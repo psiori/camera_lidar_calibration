@@ -74,6 +74,7 @@ class CameraLidarCalibrationConan(ConanFile):
         self.requires("spdlog/1.12.0")
         self.requires("boost/1.83.0")
         self.requires("nlohmann_json/3.11.3")
+        self.requires("yaml-cpp/0.8.0")
 
     def layout(self):
         cmake_layout(self)

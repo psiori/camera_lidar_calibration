@@ -2762,7 +2762,7 @@ QString defaultImageMaskPathInSession(const QString& session_dir, const std::str
          sanitizedDatasetIdForFilename(dataset_id) + QStringLiteral(".png");
 }
 
-/// Default fused dense PCD path beside session.json (matches post-fusion export naming).
+/// Default fused dense PCD path beside the session file (matches post-fusion export naming).
 QString defaultFusedCloudPathInSession(const QString& session_dir, const std::string& dataset_id,
                                        bool inspection) {
   const QString prefix =
@@ -3627,14 +3627,18 @@ void AppController::emitSessionUiState() {
   }
 }
 
-/// Load session.json from a directory and refresh all UI state.
+/// Load a session from a directory and refresh all UI state.
 bool AppController::loadSession(const QString &directory) {
   const QString dir = normalizedDirectoryPath(directory);
   if (dir.isEmpty()) {
     setStatus(QStringLiteral("Session directory is empty"));
     return false;
   }
-  const QString path = dir + QStringLiteral("/session.json");
+  QString path = dir + QStringLiteral("/session.yaml");
+  const QString legacy_path = dir + QStringLiteral("/session.json");
+  if (!QFileInfo::exists(path) && QFileInfo::exists(legacy_path)) {
+    path = legacy_path;
+  }
   clc::SessionData loaded;
   std::string load_error;
   if (!clc::load_session(path.toStdString(), loaded, load_error)) {
@@ -3666,7 +3670,7 @@ bool AppController::loadSession(const QString &directory) {
   setSessionDirectory(dir);
   if (!session_.calibration_datasets.empty() &&
       !activeDatasetEntry().cloud_directory.empty()) {
-    // Keep catalog from session.json when present; rescanning would pick up fused_*.pcd exports.
+    // Keep the saved catalog when present; rescanning would pick up fused_*.pcd exports.
     if (activeDatasetEntry().pcd_paths.empty()) {
       refreshPcdCatalog();
     } else {
@@ -3740,7 +3744,7 @@ bool AppController::loadSession(const QString &directory) {
   return true;
 }
 
-/// Write session.json and related paths to a directory.
+/// Write session.yaml and related paths to a directory.
 bool AppController::saveSession(const QString &directory) {
   const QString dir = normalizedDirectoryPath(
       directory.isEmpty() ? session_directory_ : directory);
@@ -3766,7 +3770,7 @@ bool AppController::saveSession(const QString &directory) {
   rememberActiveScanMask();
   persistCalibrationImageMasksToSessionDir(dir);
   persistFusedCloudsToSessionDir(dir);
-  const QString path = dir + QStringLiteral("/session.json");
+  const QString path = dir + QStringLiteral("/session.yaml");
   if (!clc::save_session(path.toStdString(), session_)) {
     setStatus(QStringLiteral("Failed to save session to %1").arg(path));
     return false;

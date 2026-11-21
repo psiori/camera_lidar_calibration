@@ -37,6 +37,7 @@ endif()
 
 find_package(PCL REQUIRED COMPONENTS io)
 find_package(nlohmann_json REQUIRED)
+find_package(yaml-cpp CONFIG REQUIRED)
 
 if(CLC_DEV_BUILD)
   if(NOT TARGET vlcal_align)

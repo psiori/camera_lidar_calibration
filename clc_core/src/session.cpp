@@ -9,15 +9,88 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 
 #include <clc_core/range_image.hpp>
 
 #include <nlohmann/json.hpp>
+#include <yaml-cpp/yaml.h>
 
 namespace clc {
 
 namespace {
+
+// Keep one set of session fields and validation rules for both file formats.
+void emit_yaml(YAML::Emitter& out, const nlohmann::json& value) {
+  if (value.is_object()) {
+    out << YAML::BeginMap;
+    for (auto it = value.begin(); it != value.end(); ++it) {
+      out << YAML::Key << it.key() << YAML::Value;
+      emit_yaml(out, it.value());
+    }
+    out << YAML::EndMap;
+  } else if (value.is_array()) {
+    out << YAML::BeginSeq;
+    for (const auto& item : value) {
+      emit_yaml(out, item);
+    }
+    out << YAML::EndSeq;
+  } else if (value.is_string()) {
+    out << YAML::DoubleQuoted << value.get_ref<const std::string&>();
+  } else if (value.is_null() || (value.is_number_float() && !std::isfinite(value.get<double>()))) {
+    out << YAML::Null;
+  } else {
+    // Keep the shortest decimal spelling that preserves the stored value.
+    std::string scalar = value.dump();
+    const auto exponent = scalar.find('e');
+    if (value.is_number_float() && exponent != std::string::npos && scalar.find('.') == std::string::npos) {
+      scalar.insert(exponent, ".0");
+    }
+    out << scalar;
+  }
+}
+
+nlohmann::json yaml_to_json(const YAML::Node& node, unsigned depth, std::size_t& remaining_nodes) {
+  // Bound the work needed to expand nested or repeated YAML aliases.
+  if (depth > 64 || remaining_nodes == 0) {
+    throw std::runtime_error("YAML session is too deeply nested or expands to too many values");
+  }
+  --remaining_nodes;
+  if (node.IsMap()) {
+    auto result = nlohmann::json::object();
+    for (const auto& entry : node) {
+      result[entry.first.as<std::string>()] = yaml_to_json(entry.second, depth + 1, remaining_nodes);
+    }
+    return result;
+  }
+  if (node.IsSequence()) {
+    auto result = nlohmann::json::array();
+    for (const auto& item : node) {
+      result.push_back(yaml_to_json(item, depth + 1, remaining_nodes));
+    }
+    return result;
+  }
+  if (node.IsNull()) return nullptr;
+  const auto& scalar = node.Scalar();
+  const auto& tag = node.Tag();
+  if (tag == "!" || tag == "tag:yaml.org,2002:str") return scalar;
+  auto value = nlohmann::json::parse(scalar, nullptr, false);
+  if (value.is_boolean() || value.is_number()) return value;
+  const double number = node.as<double>(NAN);
+  if (std::isfinite(number)) return number;
+  return scalar;
+}
+
+nlohmann::json read_session_fields(std::istream& input, bool is_json) {
+  if (is_json) return nlohmann::json::parse(input);
+  const auto docs = YAML::LoadAll(input);
+  if (docs.size() != 1) {
+    throw std::runtime_error("expected one YAML document");
+  }
+  std::size_t remaining_nodes = 1'000'000;
+  return yaml_to_json(docs.front(), 0, remaining_nodes);
+}
 
 /// Writes `T` as a 16-element array: 4×4 matrix flattened in row-major order (row 0, then row 1, …).
 void save_pose(nlohmann::json& j, const std::string& key, const Mat4d& T) {
@@ -43,12 +116,13 @@ nlohmann::json worldmodel_transform(const Mat4d& T) {
           {"translation", {{"x", rounded(T(0, 3))}, {"y", rounded(T(1, 3))}, {"z", rounded(T(2, 3))}}}};
 }
 
-/// Loads a rotation/translation object or a legacy 16- or 7-element pose array.
+/// Loads a named transform, a legacy rotation/translation object, or a legacy pose array.
 bool load_pose(const nlohmann::json& j, const std::string& key, Mat4d& T) {
   if (!j.contains(key)) {
     return false;
   }
-  const auto& v = j[key];
+  const auto& entry = j[key];
+  const auto& v = entry.contains("transform") ? entry["transform"] : entry;
   if (v.is_object()) {
     if (!v.contains("rotation") || !v["rotation"].is_object() ||
         !v.contains("translation") || !v["translation"].is_object()) return false;
@@ -575,17 +649,20 @@ bool save_session(const std::string& path, const SessionData& session_in) {
     j["inspection_datasets"].push_back(std::move(entry));
   }
   j["scan_time"] = scan_time_to_json(session.scan_time);
-  j["T_camera_lidar"] = worldmodel_transform(session.T_camera_lidar);
-  j["T_lidar_camera"] = worldmodel_transform(inverseRigid(session.T_camera_lidar));
+  j["T_camera_lidar"] = {{"frame", "lidar"}, {"parent", "camera"},
+                         {"transform", worldmodel_transform(session.T_camera_lidar)}};
+  j["T_lidar_camera"] = {{"frame", "camera"}, {"parent", "lidar"},
+                         {"transform", worldmodel_transform(inverseRigid(session.T_camera_lidar))}};
   save_pose(j, "T_camera_lidar_initial", session.T_camera_lidar_initial);
   j["extrinsic_available"] = session.extrinsic_available;
   j["calibration_params"] = calibration_params_to_json(session.calibration_params);
+  YAML::Emitter out;
+  emit_yaml(out, j);
+  if (!out.good()) return false;
   std::ofstream ofs(path);
-  if (!ofs) {
-    return false;
-  }
-  ofs << j.dump(2);
-  return true;
+  ofs << out.c_str() << '\n';
+  ofs.close();
+  return static_cast<bool>(ofs);
 }
 
 bool load_session(const std::string& path, SessionData& session, std::string& error) {
@@ -595,11 +672,12 @@ bool load_session(const std::string& path, SessionData& session, std::string& er
     error = "cannot open file: " + path;
     return false;
   }
+  const bool is_json = std::filesystem::path(path).extension() == ".json";
   nlohmann::json j;
   try {
-    ifs >> j;
+    j = read_session_fields(ifs, is_json);
   } catch (const std::exception& e) {
-    error = std::string("JSON parse error: ") + e.what();
+    error = std::string(is_json ? "JSON parse error: " : "YAML parse error: ") + e.what();
     return false;
   }
 
@@ -805,15 +883,15 @@ bool rasterize_global_mask(
   return true;
 }
 
-bool fusion_params_from_json_file(const std::string& path, glim_cloud_fusion::FusionParams& params, std::string& error) {
+bool fusion_params_from_file(const std::string& path, glim_cloud_fusion::FusionParams& params, std::string& error) {
   try {
     std::ifstream in(path);
     if (!in) {
       error = "cannot open file: " + path;
       return false;
     }
-    nlohmann::json j;
-    in >> j;
+    const auto extension = std::filesystem::path(path).extension();
+    const auto j = read_session_fields(in, extension != ".yaml" && extension != ".yml");
     if (j.contains("fusion_params") && j["fusion_params"].is_object() &&
         fusion_params_from_json(j["fusion_params"], params)) {
       return true;
@@ -832,6 +910,10 @@ bool fusion_params_from_json_file(const std::string& path, glim_cloud_fusion::Fu
     error = e.what();
     return false;
   }
+}
+
+bool fusion_params_from_json_file(const std::string& path, glim_cloud_fusion::FusionParams& params, std::string& error) {
+  return fusion_params_from_file(path, params, error);
 }
 
 void print_fusion_params(std::ostream& out, const glim_cloud_fusion::FusionParams& params) {

@@ -42,8 +42,8 @@ void print_usage(const char* prog) {
     << "  --output PATH               Write fused cloud as binary PCD (XYZ + intensity)\n"
     << "  --max-scans N               Only process first N files after timestamp sort\n"
     << "  --glim-config DIR           GLIM config directory (silences missing /config.json)\n"
-    << "  --params-json PATH          Load fusion_params from session.json or fusion_params JSON\n"
-    << "  --print-params              Print effective FusionParams and exit (with --params-json only)\n\n"
+    << "  --params PATH               Load fusion parameters from a session or settings file (YAML or JSON)\n"
+    << "  --print-params              Print effective FusionParams and exit (with --params only)\n\n"
     << "Output merge:\n"
     << "  --voxel-resolution M        Accumulated output voxel size in meters (default: 0.01)\n\n"
     << "Scan time / deskew:\n"
@@ -118,7 +118,7 @@ struct Options {
   std::optional<double> slam_global_min_loop_overlap;
   std::string output_path = "out.pcd";
   std::string glim_config_dir;
-  std::string params_json_path;
+  std::string params_path;
   bool print_params_only = false;
   bool integrator_debug = false;
   glim_cloud_fusion::TimeUnit time_unit = glim_cloud_fusion::TimeUnit::Nanoseconds;
@@ -357,8 +357,8 @@ std::optional<Options> parse_args(int argc, char** argv) {
       opt.glim_config_dir = argv[++i];
       continue;
     }
-    if (arg == "--params-json" && i + 1 < argc) {
-      opt.params_json_path = argv[++i];
+    if ((arg == "--params" || arg == "--params-json") && i + 1 < argc) {
+      opt.params_path = argv[++i];
       continue;
     }
     if (arg == "--time-unit" && i + 1 < argc) {
@@ -404,9 +404,9 @@ std::optional<Options> parse_args(int argc, char** argv) {
 
 glim_cloud_fusion::FusionParams build_fusion_params(const Options& opt) {
   glim_cloud_fusion::FusionParams params;
-  if (!opt.params_json_path.empty()) {
+  if (!opt.params_path.empty()) {
     std::string err;
-    if (!clc::fusion_params_from_json_file(opt.params_json_path, params, err)) {
+    if (!clc::fusion_params_from_file(opt.params_path, params, err)) {
       throw std::runtime_error(err);
     }
   } else {
@@ -451,10 +451,10 @@ int main(int argc, char** argv) {
     }
 #endif
     std::vector<std::uint8_t> mask_pixels;
-    if (!opt.params_json_path.empty()) {
+    if (!opt.params_path.empty()) {
       clc::SessionData session;
       std::string session_err;
-      if (clc::load_session(opt.params_json_path, session, session_err)) {
+      if (clc::load_session(opt.params_path, session, session_err)) {
         const auto scan = clc::scan_pcd_source(opt.directory, 0, 0);
         if (!opt.print_params_only && !scan.error.empty()) {
           std::cerr << "Unable to read scan geometry: " << scan.error << "\n";
@@ -468,7 +468,7 @@ int main(int argc, char** argv) {
             session.global_mask.height == scan.reference_height) mask = &session.global_mask;
         if (mask && (!mask->ops.empty() || !mask->path.empty())) {
           std::string mask_err;
-          const auto session_dir = std::filesystem::path(opt.params_json_path).parent_path();
+          const auto session_dir = std::filesystem::path(opt.params_path).parent_path();
           if (!clc::rasterize_global_mask(*mask, session_dir.string(), mask_pixels, mask_err)) {
             std::cerr << "Unable to load scan mask: " << mask_err << "\n";
             return 1;

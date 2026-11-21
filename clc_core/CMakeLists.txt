@@ -42,7 +42,7 @@ target_link_libraries(clc_core PUBLIC
   opencv_imgproc
   opencv_imgcodecs
 )
-target_link_libraries(clc_core PRIVATE Eigen3::Eigen)
+target_link_libraries(clc_core PRIVATE Eigen3::Eigen yaml-cpp::yaml-cpp)
 if(PCL_INCLUDE_DIRS)
   target_include_directories(clc_core SYSTEM PUBLIC ${PCL_INCLUDE_DIRS})
 endif()
@@ -50,6 +50,6 @@ endif()
 option(BUILD_CLC_CORE_TESTS "Build clc_core unit tests" ON)
 if(BUILD_CLC_CORE_TESTS)
   add_executable(clc_core_tests tests/clc_core_tests.cpp)
-  target_link_libraries(clc_core_tests PRIVATE clc_core)
+  target_link_libraries(clc_core_tests PRIVATE clc_core yaml-cpp::yaml-cpp)
   add_test(NAME clc_core_tests COMMAND clc_core_tests)
 endif()

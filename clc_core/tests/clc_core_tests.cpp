@@ -18,7 +18,7 @@
 #include <clc_core/session.hpp>
 #include <clc_core/calibration_service.hpp>
 
-#include <nlohmann/json.hpp>
+#include <yaml-cpp/yaml.h>
 
 #include <vlcal/calib/visual_camera_calibration.hpp>
 
@@ -268,7 +268,7 @@ void test_global_mask_ops_session_round_trip() {
   session.global_mask.ops.push_back(op);
   session.global_mask.width = 64;
   session.global_mask.height = 32;
-  const auto path = std::filesystem::temp_directory_path() / "clc_session_global_mask_ops.json";
+  const auto path = std::filesystem::temp_directory_path() / "clc_session_global_mask_ops.yaml";
   assert(clc::save_session(path.string(), session));
   clc::SessionData loaded;
   std::string error;
@@ -289,7 +289,7 @@ void test_image_mask_session_round_trip() {
   ds.image_mask.path = "/tmp/image_mask_test.png";
   ds.image_mask.width = 640;
   ds.image_mask.height = 480;
-  const auto path = std::filesystem::temp_directory_path() / "clc_session_image_mask.json";
+  const auto path = std::filesystem::temp_directory_path() / "clc_session_image_mask.yaml";
   assert(clc::save_session(path.string(), session));
   clc::SessionData loaded;
   std::string error;
@@ -331,18 +331,24 @@ void test_session_round_trip() {
   session.fusion_params.scan_time = session.scan_time;
   ds.fusion_params.scan_time = session.scan_time;
 
-  const auto path = std::filesystem::temp_directory_path() / "clc_session_test.json";
+  const auto path = std::filesystem::temp_directory_path() / "clc_session_test.yaml";
   assert(clc::save_session(path.string(), session));
   {
-    std::ifstream in(path.string());
-    const nlohmann::json saved = nlohmann::json::parse(in);
-    assert(saved["T_camera_lidar"].is_object());
-    assert(saved["T_camera_lidar"]["rotation"]["r01"] == -1.);
-    assert(saved["T_camera_lidar"]["translation"]["x"] == 1.1234568);
-    assert(saved["T_lidar_camera"]["rotation"]["r01"] == 1.);
-    assert(saved["T_lidar_camera"]["translation"]["x"] == -2.);
-    assert(saved["T_lidar_camera"]["translation"]["y"] == 1.1234568);
-    assert(!saved.contains("transform"));
+    const auto saved = YAML::LoadFile(path.string());
+    const auto lidar_frame = saved["T_camera_lidar"];
+    const auto camera_frame = saved["T_lidar_camera"];
+    assert(lidar_frame["frame"].as<std::string>() == "lidar");
+    assert(lidar_frame["parent"].as<std::string>() == "camera");
+    assert(camera_frame["frame"].as<std::string>() == "camera");
+    assert(camera_frame["parent"].as<std::string>() == "lidar");
+    const auto camera_lidar = lidar_frame["transform"];
+    const auto lidar_camera = camera_frame["transform"];
+    assert(camera_lidar.IsMap());
+    assert(camera_lidar["rotation"]["r01"].as<double>() == -1.);
+    assert(camera_lidar["translation"]["x"].as<double>() == 1.1234568);
+    assert(lidar_camera["rotation"]["r01"].as<double>() == 1.);
+    assert(lidar_camera["translation"]["x"].as<double>() == -2.);
+    assert(lidar_camera["translation"]["y"].as<double>() == 1.1234568);
   }
   clc::SessionData loaded;
   std::string error;
@@ -367,7 +373,7 @@ void test_extrinsic_available_default_identity() {
   session.scan_time.scan_duration = 0.1;
   session.fusion_params.scan_time = session.scan_time;
   const auto path =
-      std::filesystem::temp_directory_path() / "clc_session_extrinsic_flag.json";
+      std::filesystem::temp_directory_path() / "clc_session_extrinsic_flag.yaml";
   assert(clc::save_session(path.string(), session));
   clc::SessionData loaded;
   std::string error;
@@ -400,7 +406,7 @@ void test_calibration_params_defaults_and_round_trip() {
   session.fusion_params.scan_time = session.scan_time;
   session.calibration_datasets.front().fusion_params.scan_time = session.scan_time;
 
-  const auto path = std::filesystem::temp_directory_path() / "clc_session_nid_params.json";
+  const auto path = std::filesystem::temp_directory_path() / "clc_session_nid_params.yaml";
   assert(clc::save_session(path.string(), session));
   clc::SessionData loaded;
   std::string error;
@@ -517,7 +523,7 @@ void test_session_fusion_ivox_and_voxel_round_trip() {
   fusion.ivox_resolution = 0.25;
   fusion.backend = glim_cloud_fusion::FusionBackend::GlimSlam;
 
-  const auto path = std::filesystem::temp_directory_path() / "clc_session_fusion_ivox_voxel.json";
+  const auto path = std::filesystem::temp_directory_path() / "clc_session_fusion_ivox_voxel.yaml";
   assert(clc::save_session(path.string(), session));
   clc::SessionData loaded;
   std::string error;

@@ -39,7 +39,7 @@ NID optimization SHALL be started only from the **Calibrate** tab. The UI SHALL 
 
 ### Requirement: NID optimization parameters (Calibrate tab)
 
-The **Calibrate** tab SHALL expose every user-relevant field of `vlcal::VisualCameraCalibrationParams` that affects NID behavior. Controls SHALL be grouped (outer loop, inner solver, NID cost, registration type, view culling) with tooltips referencing what each field does. Values SHALL persist in `session.json` with session load/save.
+The **Calibrate** tab SHALL expose every user-relevant field of `vlcal::VisualCameraCalibrationParams` that affects NID behavior. Controls SHALL be grouped (outer loop, inner solver, NID cost, registration type, view culling) with tooltips referencing what each field does. Values SHALL persist in `session.yaml` with session load/save.
 
 The following mapping SHALL be verified in code review (and documented in `design.md`) by tracing from UI → `session_.calibration_params` → `run_alignment` / `VisualCameraCalibration`:
 

@@ -91,14 +91,14 @@ The user SHALL set output voxel resolution (e.g. 1 cm, 2 cm) via `FusionParams.v
 
 ### Requirement: Exposed fusion parameters
 
-The **Datasets** tab SHALL expose every user-relevant field on `glim_cloud_fusion::FusionParams` for the **active** fusion backend, including fusion mode, scan-time deskew, preprocess neighbor count, backend-specific solver/map fields (see `design.md` trace tables for `GlimSlam` and `CtIntegrator`), and output `voxel_resolution`. Values SHALL be edited per calibration dataset and persisted in `session.json` under each dataset’s `fusion_params` only.
+The **Datasets** tab SHALL expose every user-relevant field on `glim_cloud_fusion::FusionParams` for the **active** fusion backend, including fusion mode, scan-time deskew, preprocess neighbor count, backend-specific solver/map fields (see `design.md` trace tables for `GlimSlam` and `CtIntegrator`), and output `voxel_resolution`. Values SHALL be edited per calibration dataset and persisted in `session.yaml` under each dataset’s `fusion_params` only.
 
 Each control SHALL have an in-app tooltip. For multi-scan datasets, the **Fusion method** dropdown SHALL be visible and SHALL reflect the active dataset’s `backend`. Parameter groups SHALL be **shown and wired** only for the selected method: CT-GICP / GLIM controls when `GlimSlam`; CT integrator controls when `CtIntegrator`; shared controls (scan time, `k_neighbors`, output voxel) per `design.md`. Inactive-backend controls MAY be hidden or disabled but SHALL NOT affect `fuse_scans` for the active method. Scan-time and backend-specific blocks SHALL be disabled when the active dataset is single-scan (passthrough); output voxel and **Run fusion** remain enabled per single-scan requirement.
 
 #### Scenario: Fusion parameters persist per dataset
 
 - **WHEN** the user edits fusion parameters for the active calibration dataset and saves the session
-- **THEN** `session.json` stores those values under that dataset’s `fusion_params` and reload restores them
+- **THEN** `session.yaml` stores those values under that dataset’s `fusion_params` and reload restores them
 
 ### Requirement: Compatible fused output intensity
 

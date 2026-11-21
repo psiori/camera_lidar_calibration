@@ -17,7 +17,7 @@ The session SHALL store exactly one `T_camera_lidar` (camera pose in lidar frame
 #### Scenario: NID params in session file
 
 - **WHEN** the user saves a session after editing NID settings on Calibrate
-- **THEN** `session.json` includes serialized `calibration_params` and reload restores them to the Calibrate UI
+- **THEN** `session.yaml` includes serialized `calibration_params` and reload restores them to the Calibrate UI
 
 ### Requirement: Calibration and inspection datasets
 
@@ -72,7 +72,7 @@ Each calibration dataset SHALL store its own `FusionParams` and `ScanTimeParams`
 #### Scenario: Extended fusion_params in session file
 
 - **WHEN** the user saves a session after editing CT-GICP settings on Datasets
-- **THEN** `session.json` includes the extended `fusion_params` object for each dataset and reload restores them to the UI
+- **THEN** `session.yaml` includes the extended `fusion_params` object for each dataset and reload restores them to the UI
 
 #### Scenario: Copy on add
 
@@ -106,13 +106,18 @@ The session SHALL be saveable and loadable to a directory including intrinsics, 
 - **WHEN** the user saves the session and later loads the same session directory
 - **THEN** intrinsics, extrinsics, global lidar mask reference, per-dataset image mask references, dataset paths, fusion settings, fused cloud paths, and correspondences are restored
 
-### Requirement: Single supported session schema (pre-stable)
+### Requirement: YAML session files and legacy JSON imports
 
-Until the first stable release, the application SHALL support **only** the current `session.json` shape written by the app. Load SHALL **not** implement migration, inference, or fallbacks for omitted fields from earlier experimental saves. If `session.json` is missing required keys (including per-dataset `fusion_params.backend`), load SHALL fail with a clear error.
+The application SHALL save sessions as `session.yaml`. The `T_camera_lidar` and `T_lidar_camera` entries SHALL each contain a `transform` block with `rotation` keys `r00` through `r22` and `translation` keys `x`, `y`, and `z`. `frame` names the input frame and `parent` names the output frame. They are `lidar` and `camera` for `T_camera_lidar`, with the names swapped for `T_lidar_camera`.
 
-#### Scenario: Outdated session file
+#### Scenario: Legacy session import
 
-- **WHEN** the user loads a `session.json` that does not match the current schema
+- **WHEN** a session directory has a legacy `session.json` and no `session.yaml`
+- **THEN** Load reads the JSON file and the next Save writes `session.yaml`
+
+#### Scenario: Invalid session file
+
+- **WHEN** the selected YAML or JSON session file is missing required fields
 - **THEN** load fails with an error message and the session is not partially applied
 
 #### Scenario: Save and reload
@@ -127,12 +132,12 @@ The UI SHALL expose session directory, Load, and Save on the main window.
 #### Scenario: Load session from UI
 
 - **WHEN** the user chooses a session directory and activates Load
-- **THEN** `session.json` is read and the UI shows restored dataset paths, fusion/scan-time settings, intrinsics (if saved), global and per-dataset image mask references when saved, and `T_camera_lidar` (camera triad and frustum overlays reflect the restored pose)
+- **THEN** `session.yaml` is read when present, with `session.json` as the fallback. The UI shows restored dataset paths, fusion/scan-time settings, intrinsics (if saved), global and per-dataset image mask references when saved, and `T_camera_lidar` (camera triad and frustum overlays reflect the restored pose)
 
 #### Scenario: Save session from UI
 
 - **WHEN** the user activates Save for the current session directory
-- **THEN** `session.json` reflects the current session state (paths, parameters, extrinsic, global lidar mask reference, and per-dataset image mask references when applicable)
+- **THEN** `session.yaml` reflects the current session state (paths, parameters, extrinsic, global lidar mask reference, and per-dataset image mask references when applicable)
 
 ### Requirement: Structured scan geometry validation
 

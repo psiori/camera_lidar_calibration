@@ -91,12 +91,13 @@ inline bool session_extrinsic_available(const SessionData& session) {
   return session.extrinsic_available;
 }
 
+/// Saves session state as YAML.
 bool save_session(const std::string& path, const SessionData& session);
-/// Loads session state from `session.json`. On failure, `error` describes what went wrong.
+/// Loads a YAML session or a legacy .json session. On failure, `error` describes what went wrong.
 bool load_session(const std::string& path, SessionData& session, std::string& error);
 
 /// Build a WxH mask raster from `meta.ops`, or load `meta.path` when ops are empty.
-/// `session_directory` is the folder containing session.json (used to resolve relative PNG paths).
+/// `session_directory` is the folder containing the session file (used to resolve relative PNG paths).
 bool rasterize_global_mask(
   const GlobalMaskMeta& meta,
   const std::string& session_directory,
@@ -108,7 +109,9 @@ int default_fusion_num_threads();
 void apply_default_fusion_params(glim_cloud_fusion::FusionParams& params);
 void apply_default_scan_time_params(glim_cloud_fusion::ScanTimeParams& scan_time);
 bool scan_time_duration_valid(const glim_cloud_fusion::ScanTimeParams& scan_time);
-/// Parse a `fusion_params` object or a full `session.json` (uses top-level or first calibration dataset).
+/// Read fusion parameters from a YAML or JSON file, either standalone or in a full session.
+bool fusion_params_from_file(const std::string& path, glim_cloud_fusion::FusionParams& params, std::string& error);
+/// Compatibility entry point for JSON callers.
 bool fusion_params_from_json_file(const std::string& path, glim_cloud_fusion::FusionParams& params, std::string& error);
 void print_fusion_params(std::ostream& out, const glim_cloud_fusion::FusionParams& params);
 /// Defaults aligned with vlcal `calibrate` / team preprocess CLI (NID + fusion voxel).

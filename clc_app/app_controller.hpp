@@ -46,7 +46,7 @@ class AppController : public QObject {
   Q_PROPERTY(int timeUnit READ timeUnit WRITE setTimeUnit NOTIFY scanTimeChanged)
 
   // Session paths (primary / legacy single-dataset fields mirror active dataset)
-  /// Folder that contains or will contain session.json.
+  /// Folder that contains or will contain the session file.
   Q_PROPERTY(QString sessionDirectory READ sessionDirectory WRITE setSessionDirectory NOTIFY sessionPathsChanged)
   /// Camera image path for the active calibration dataset.
   Q_PROPERTY(QString imagePath READ imagePath WRITE setImagePath NOTIFY sessionPathsChanged)
@@ -479,7 +479,7 @@ private:
   void reloadImageMaskForDataset(int dataset_index);
   /// Raster size for a dataset's image mask (matches the calibration image).
   bool imageMaskRasterSizeForDataset(int dataset_index, int& width, int& height) const;
-  /// Write the shared image mask into the session directory before session.json.
+  /// Write the shared image mask into the session directory before saving the session.
   void persistCalibrationImageMasksToSessionDir(const QString& dir);
   /// Write fused dense PCDs into the session directory and update dataset fused_cloud_path.
   void persistFusedCloudsToSessionDir(const QString& dir);
@@ -537,7 +537,7 @@ private:
   void joinWorker();
   void setWorkerRunning(bool running);
 
-  clc::SessionData session_;                              /// Loaded session.json state.
+  clc::SessionData session_;                              /// Loaded session state.
   clc::DatasetEntry empty_calibration_dataset_scratch_;   /// Fallback when no datasets exist.
   clc::PointColorModel color_model_;                      /// Camera RGB projection for viewer tint.
   cv::Mat projection_image_;                              /// BGR image used for color_model_.
@@ -574,7 +574,7 @@ private:
   QTimer range_colormap_debounce_;
   glim_cloud_fusion::DensePointCloud fused_cloud_;        /// Result of last fusion for active dataset.
   QString status_message_ = QStringLiteral("Ready");
-  QString session_directory_;                             /// Folder containing session.json.
+  QString session_directory_;                             /// Folder containing the session file.
   int point_count_ = 0;                                   /// Points shown in viewer (status bar).
   bool fusion_blocked_ = false;                           /// True when catalog is invalid for fusion.
   QString fusion_block_reason_;                           /// Why fusion is blocked.
