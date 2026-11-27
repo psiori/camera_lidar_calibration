@@ -1,11 +1,35 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
 #include <clc_core/session.hpp>
 
 namespace clc {
+
+enum class PoseAssociationMode { ClosestScan, Interpolate };
+
+struct ScanAssociation {
+  std::size_t before = 0;
+  std::size_t after = 0;
+  double image_stamp = 0.0;
+  double before_stamp = 0.0;
+  double after_stamp = 0.0;
+};
+
+/// Match an image to scan-start timestamps, with a one-second limit per scan.
+bool associate_image_with_scans(const std::string& image_path,
+                                const std::vector<std::string>& scan_paths,
+                                PoseAssociationMode mode,
+                                ScanAssociation& association,
+                                std::string& error);
+
+/// Return the world pose of the LiDAR at the selected image time.
+bool associated_scan_pose(const ScanAssociation& association,
+                          const std::vector<Mat4d>& scan_poses,
+                          Mat4d& world_from_lidar,
+                          std::string& error);
 
 /// Dataset id from the first PCD filename (lexicographic / chronological scan order).
 std::string dataset_id_from_first_scan(const std::vector<std::string>& sorted_pcd_paths);

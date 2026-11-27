@@ -18,6 +18,10 @@
 
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFile>
+#include <QSaveFile>
+#include <QDir>
+#include <QUuid>
 #include <camera/create_camera.hpp>
 
 #include <clc_core/calibration_providers.hpp>
@@ -282,6 +286,7 @@ void AppController::setWorkerRunning(bool running) {
   const bool was = worker_running_.exchange(running);
   if (was != running) {
     emit busyWorkingChanged();
+    emit calibrationDatasetsChanged();
     emit activeDatasetSelectionLockChanged();
     refreshViewerAnnotationState();
   }
@@ -313,6 +318,8 @@ int AppController::timeUnit() const {
 }
 
 void AppController::setScanDuration(double seconds) {
+  if (worker_running_) return;
+  if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty()) && scanDuration() == seconds) return;
   if (main_work_tab_ != 3 && session_.calibration_datasets.empty()) {
     session_.scan_time.scan_duration = seconds;
     session_.fusion_params.scan_time = session_.scan_time;
@@ -321,10 +328,13 @@ void AppController::setScanDuration(double seconds) {
     ds.scan_time.scan_duration = seconds;
     ds.fusion_params.scan_time = ds.scan_time;
   }
+  updateRecordingSettings();
   emit scanTimeChanged();
 }
 
 void AppController::setTimeOrigin(int origin) {
+  if (worker_running_) return;
+  if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty()) && timeOrigin() == origin) return;
   auto value = static_cast<glim_cloud_fusion::TimeOrigin>(origin);
   if (main_work_tab_ != 3 && session_.calibration_datasets.empty()) {
     session_.scan_time.time_origin = value;
@@ -334,10 +344,13 @@ void AppController::setTimeOrigin(int origin) {
     ds.scan_time.time_origin = value;
     ds.fusion_params.scan_time = ds.scan_time;
   }
+  updateRecordingSettings();
   emit scanTimeChanged();
 }
 
 void AppController::setTimeUnit(int unit) {
+  if (worker_running_) return;
+  if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty()) && timeUnit() == unit) return;
   auto value = static_cast<glim_cloud_fusion::TimeUnit>(unit);
   if (main_work_tab_ != 3 && session_.calibration_datasets.empty()) {
     session_.scan_time.time_unit = value;
@@ -347,6 +360,7 @@ void AppController::setTimeUnit(int unit) {
     ds.scan_time.time_unit = value;
     ds.fusion_params.scan_time = ds.scan_time;
   }
+  updateRecordingSettings();
   emit scanTimeChanged();
 }
 
@@ -534,6 +548,7 @@ QString AppController::intrinsicsPath() const {
 
 /// Update Session Directory (QML property backing).
 void AppController::setSessionDirectory(const QString &directory) {
+  if (worker_running_) return;
   const QString normalized = normalizedDirectoryPath(directory);
   if (session_directory_ == normalized) {
     return;
@@ -544,6 +559,7 @@ void AppController::setSessionDirectory(const QString &directory) {
 
 /// Update Image Path (QML property backing).
 void AppController::setImagePath(const QString &path) {
+  if (worker_running_) return;
   const QString normalized = QFileInfo(path).absoluteFilePath();
   if (imagePath() == normalized) {
     return;
@@ -587,6 +603,7 @@ void AppController::setImagePath(const QString &path) {
 
 /// Update Pcd Directory (QML property backing).
 void AppController::setPcdDirectory(const QString &path) {
+  if (worker_running_) return;
   const QString normalized = normalizedPcdPath(path);
   if (pcdDirectory() == normalized) {
     return;
@@ -661,6 +678,7 @@ void AppController::setActiveCalibrationDatasetIndex(int index) {
   }
   active_calibration_dataset_index_ = clamped;
   pending_correspondence_3d_.reset();
+  pending_correspondence_2d_.reset();
   selected_correspondence_row_ = -1;
   // Fused vs preview intensities use different scales; recompute colormap limits per dataset.
   viewer_scalar_bounds_valid_ = false;
@@ -759,7 +777,7 @@ bool AppController::addInspectionDatasetFromPaths(const QString &image, const QS
   entry.fusion_params.scan_time = entry.scan_time;
   std::string err;
   if (!clc::validate_dataset_image_first_scan_time(entry, err)) { setStatus(QString::fromStdString(err)); return false; }
-  if (!intrinsics.isEmpty() && !loadIntrinsicsFile(intrinsics)) return false;
+  if (!ensureDatasetIntrinsics(intrinsics)) return false;
   clc::sync_dataset_fusion_status(entry);
   session_.inspection_datasets.push_back(std::move(entry));
   setActiveInspectionDatasetIndex(static_cast<int>(session_.inspection_datasets.size()) - 1);
@@ -791,15 +809,15 @@ bool AppController::activeDatasetReady() const {
 
 /// AppController::canPickCorrespondences implementation.
 bool AppController::canPickCorrespondences() const {
-  if (session_.calibration_datasets.empty() ||
+  if (session_.camera.intrinsics.size() != 4 || session_.calibration_datasets.empty() ||
       active_calibration_dataset_index_ < 0 ||
       active_calibration_dataset_index_ >=
           static_cast<int>(session_.calibration_datasets.size())) {
     return false;
   }
-  return clc::dataset_pickable(
-      session_.calibration_datasets[static_cast<std::size_t>(
-          active_calibration_dataset_index_)]);
+  const auto& dataset = session_.calibration_datasets[static_cast<std::size_t>(active_calibration_dataset_index_)];
+  if (!dataset.recording_id.empty() && !calibrationDatasetHasUsableCloud(active_calibration_dataset_index_)) return false;
+  return clc::dataset_pickable(dataset);
 }
 
 /// AppController::isCalibrationDatasetReady implementation.
@@ -835,6 +853,14 @@ bool AppController::calibrationDatasetHasUsableCloud(int dataset_index) const {
       session_.calibration_datasets[static_cast<std::size_t>(dataset_index)];
   if (!calibrationDatasetBaseFieldsOk(ds)) {
     return false;
+  }
+  if (!ds.recording_id.empty()) {
+    const auto* recording = recordingForDataset(ds);
+    if (!recording || !recording->fusion_complete ||
+        recording->scan_poses.size() != recording->pcd_paths.size()) return false;
+    const auto cached = recording_cloud_cache_.find(recording->id);
+    return (cached != recording_cloud_cache_.end() && cached->second && !cached->second->points.empty()) ||
+           (!recording->fused_cloud_path.empty() && std::filesystem::exists(recording->fused_cloud_path));
   }
   if (clc::dataset_is_single_scan(ds)) {
     return ds.fusion_complete && !ds.pcd_paths.empty();
@@ -1018,10 +1044,221 @@ QString AppController::pickAddDatasetIntrinsics(const QString &initial_dir) {
       QStringLiteral("YAML (*.yaml *.yml);;OpenCV (*.xml)"));
 }
 
+QString AppController::pickRecordingDirectory(const QString& title, const QString& initial_dir) {
+  return QFileDialog::getExistingDirectory(nullptr, title, initial_dir);
+}
+
+QStringList AppController::recordingImages(const QString& directory) const {
+  QDir dir(directory);
+  const auto files = dir.entryInfoList({QStringLiteral("*.png"), QStringLiteral("*.jpg"),
+      QStringLiteral("*.jpeg"), QStringLiteral("*.bmp"), QStringLiteral("*.tif"),
+      QStringLiteral("*.tiff")}, QDir::Files, QDir::Name);
+  QStringList images;
+  for (const auto& file : files) images.push_back(file.absoluteFilePath());
+  return images;
+}
+
+QVariantMap AppController::matchRecordingImage(const QString& image, const QString& scans,
+                                                const QString& recording_id, bool interpolate) const {
+  auto paths = clc::list_pcd_files(scans.toStdString());
+  if (!recording_id.isEmpty()) {
+    const auto recording = std::find_if(session_.recordings.begin(), session_.recordings.end(),
+        [&](const auto& entry) { return entry.id == recording_id.toStdString(); });
+    if (recording == session_.recordings.end()) return {{QStringLiteral("valid"), false}, {QStringLiteral("error"), QStringLiteral("Recording no longer exists")}};
+    paths = recording->pcd_paths;
+  }
+  std::string error;
+  clc::ScanAssociation match;
+  if (!clc::finalize_pcd_catalog_paths(paths, error) ||
+      !clc::associate_image_with_scans(image.toStdString(), paths,
+          interpolate ? clc::PoseAssociationMode::Interpolate : clc::PoseAssociationMode::ClosestScan,
+          match, error)) {
+    return {{QStringLiteral("valid"), false}, {QStringLiteral("error"), QString::fromStdString(error)}};
+  }
+  const auto preview = std::abs(match.image_stamp - match.before_stamp) <=
+                       std::abs(match.after_stamp - match.image_stamp) ? match.before : match.after;
+  return {{QStringLiteral("valid"), true},
+          {QStringLiteral("before"), QString::fromStdString(paths[match.before])},
+          {QStringLiteral("after"), QString::fromStdString(paths[match.after])},
+          {QStringLiteral("beforeDelta"), match.before_stamp - match.image_stamp},
+          {QStringLiteral("afterDelta"), match.after_stamp - match.image_stamp},
+          {QStringLiteral("preview"), QString::fromStdString(paths[preview])}};
+}
+
+bool AppController::previewRecordingScan(QObject* viewer, const QString& path) {
+  auto* item = qobject_cast<psiviz::PointCloudItem*>(viewer);
+  if (item && path.isEmpty()) return true;
+  clc::PointXYZITCloud cloud;
+  std::string error;
+  if (!item || !clc::load_pcd_xyzit(path.toStdString(), cloud, error, true)) {
+    if (!error.empty()) setStatus(QString::fromStdString(error));
+    return false;
+  }
+  QVector<float> positions;
+  QVector<float> intensities;
+  positions.reserve(static_cast<qsizetype>(cloud.scan.points.size() * 3));
+  intensities.reserve(static_cast<qsizetype>(cloud.scan.points.size()));
+  for (std::size_t i = 0; i < cloud.scan.points.size(); ++i) {
+    const auto& point = cloud.scan.points[i];
+    positions << point.x() << point.y() << point.z();
+    intensities << (i < cloud.scan.intensities.size() ? cloud.scan.intensities[i] : 0.0f);
+  }
+  const bool first_cloud = !item->hasPointCloudContent();
+  item->setPointCloudData(positions, intensities, {});
+  if (first_cloud) item->frameCameraToContent();
+  return true;
+}
+
+bool AppController::calibrationDatasetLinked(int index) const {
+  return index >= 0 && index < static_cast<int>(session_.calibration_datasets.size()) &&
+         !session_.calibration_datasets[index].recording_id.empty();
+}
+
+bool AppController::calibrationDatasetsLinked(int first, int second) const {
+  return calibrationDatasetLinked(first) && calibrationDatasetLinked(second) &&
+         session_.calibration_datasets[first].recording_id == session_.calibration_datasets[second].recording_id;
+}
+
+QVariantMap AppController::activeRecording() const {
+  if (main_work_tab_ == 3 || session_.calibration_datasets.empty()) return {};
+  const auto* recording = recordingForDataset(activeDatasetEntry());
+  if (!recording) return {};
+  QVariantList selections;
+  for (const auto& dataset : session_.calibration_datasets) {
+    if (dataset.recording_id == recording->id) {
+      selections.push_back(QVariantMap{{QStringLiteral("image"), QString::fromStdString(dataset.image_path)},
+                                       {QStringLiteral("interpolate"), dataset.interpolate_pose}});
+    }
+  }
+  return {{QStringLiteral("id"), QString::fromStdString(recording->id)},
+          {QStringLiteral("images"), QString::fromStdString(recording->image_directory)},
+          {QStringLiteral("scans"), QString::fromStdString(recording->cloud_directory)},
+          {QStringLiteral("selections"), selections}};
+}
+
+bool AppController::applyRecording(const QString& recording_id, const QString& images,
+                                   const QString& scans, const QString& intrinsics,
+                                   const QVariantList& selections) {
+  if (worker_running_ || selections.empty() || images.isEmpty() || scans.isEmpty()) {
+    setStatus(QStringLiteral("Choose recording folders and at least one image"));
+    return false;
+  }
+  const std::string id = recording_id.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString()
+                                                 : recording_id.toStdString();
+  auto existing = std::find_if(session_.recordings.begin(), session_.recordings.end(),
+      [&](const clc::RecordingEntry& value) { return value.id == id; });
+  if (!recording_id.isEmpty() && existing == session_.recordings.end()) {
+    setStatus(QStringLiteral("Recording no longer exists"));
+    return false;
+  }
+  clc::PcdDirectoryScan scan;
+  if (existing == session_.recordings.end()) {
+    scan = clc::scan_pcd_source(scans.toStdString(), 0, 0);
+  } else {
+    scan.paths = existing->pcd_paths;
+    for (const auto& path : scan.paths) {
+      if (!std::filesystem::exists(path)) {
+        scan.error = "recording scan is missing: " + path;
+        break;
+      }
+    }
+  }
+  if (!scan.error.empty() || scan.paths.empty()) {
+    setStatus(QString::fromStdString(scan.error.empty() ? "No scans found" : scan.error));
+    return false;
+  }
+  std::vector<clc::DatasetEntry> selected;
+  QSize selected_image_size;
+  for (const auto& value : selections) {
+    const auto selection = value.toMap();
+    const QString image = QFileInfo(selection.value(QStringLiteral("image")).toString()).absoluteFilePath();
+    const bool interpolate = selection.value(QStringLiteral("interpolate")).toBool();
+    if (!QFileInfo::exists(image) || QFileInfo(image).absolutePath() != QDir(images).absolutePath() ||
+        !validateImageDimensions(image) ||
+        std::any_of(selected.begin(), selected.end(), [&](const auto& entry) { return entry.image_path == image.toStdString(); })) {
+      setStatus(QStringLiteral("Each selected image must exist and be selected once"));
+      return false;
+    }
+    const QSize image_size = QImage(image).size();
+    if (selected_image_size.isValid() && image_size != selected_image_size) {
+      setStatus(QStringLiteral("Selected images must have matching dimensions"));
+      return false;
+    }
+    selected_image_size = image_size;
+    clc::ScanAssociation association;
+    std::string error;
+    if (!clc::associate_image_with_scans(image.toStdString(), scan.paths,
+        interpolate ? clc::PoseAssociationMode::Interpolate : clc::PoseAssociationMode::ClosestScan,
+        association, error)) {
+      setStatus(QString::fromStdString(error));
+      return false;
+    }
+    clc::DatasetEntry dataset;
+    const auto prior = std::find_if(session_.calibration_datasets.begin(), session_.calibration_datasets.end(),
+        [&](const auto& value) { return value.recording_id == id && value.image_path == image.toStdString() &&
+                                        value.interpolate_pose == interpolate && value.scan_before == association.before &&
+                                        value.scan_after == association.after; });
+    if (prior != session_.calibration_datasets.end()) dataset = *prior;
+    else {
+      dataset.id = QFileInfo(image).completeBaseName().toStdString();
+      if (!clc::calibration_dataset_id_unique(session_, dataset.id) ||
+          std::any_of(selected.begin(), selected.end(), [&](const auto& entry) { return entry.id == dataset.id; })) {
+        dataset.id += "-" + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8).toStdString();
+      }
+    }
+    dataset.image_path = image.toStdString();
+    dataset.recording_id = id;
+    dataset.interpolate_pose = interpolate;
+    dataset.scan_before = association.before;
+    dataset.scan_after = association.after;
+    dataset.cloud_directory = QFileInfo(scans).absoluteFilePath().toStdString();
+    dataset.pcd_paths = scan.paths;
+    dataset.fusion_params = existing == session_.recordings.end() ? session_.fusion_params : existing->fusion_params;
+    dataset.scan_time = dataset.fusion_params.scan_time;
+    if (existing != session_.recordings.end()) {
+      dataset.fusion_complete = existing->fusion_complete;
+      dataset.fused_cloud_path = existing->fused_cloud_path;
+    }
+    selected.push_back(std::move(dataset));
+  }
+  if (!ensureDatasetIntrinsics(intrinsics)) return false;
+  if (existing == session_.recordings.end()) {
+    clc::RecordingEntry recording;
+    recording.id = id;
+    recording.image_directory = QFileInfo(images).absoluteFilePath().toStdString();
+    recording.cloud_directory = QFileInfo(scans).absoluteFilePath().toStdString();
+    recording.pcd_paths = scan.paths;
+    recording.fusion_params = session_.fusion_params;
+    session_.recordings.push_back(std::move(recording));
+  }
+  const auto previous_datasets = session_.calibration_datasets;
+  clc::erase_placeholder_calibration_datasets(session_);
+  auto& datasets = session_.calibration_datasets;
+  const auto position = std::find_if(datasets.begin(), datasets.end(),
+      [&](const auto& dataset) { return dataset.recording_id == id; });
+  const std::size_t insert_index = static_cast<std::size_t>(position - datasets.begin());
+  datasets.erase(std::remove_if(datasets.begin(), datasets.end(),
+      [&](const auto& dataset) { return dataset.recording_id == id; }), datasets.end());
+  datasets.insert(datasets.begin() + static_cast<std::ptrdiff_t>(insert_index), selected.begin(), selected.end());
+  reindexCalibrationCloudCache(previous_datasets);
+  active_calibration_dataset_index_ = static_cast<int>(insert_index);
+  clearFusedCloudCache();
+  ensureImageMaskStorage();
+  if (main_work_tab_ == 3) setMainWorkTab(0);
+  emit calibrationDatasetsChanged();
+  emit pcdCatalogChanged();
+  emit sessionPathsChanged();
+  refreshActiveDatasetVisuals();
+  emit correspondencesChanged();
+  setStatus(QStringLiteral("Recording datasets updated"));
+  return true;
+}
+
 /// AppController::addCalibrationDatasetFromPaths implementation.
 bool AppController::addCalibrationDatasetFromPaths(
     const QString &image_path, const QString &lidar_path,
     const QString &intrinsics_path) {
+  if (worker_running_) return false;
   if (!image_path.isEmpty() && !validateImageDimensions(image_path)) return false;
   if (image_path.isEmpty()) {
     setStatus(QStringLiteral("Camera image path is required"));
@@ -1040,7 +1277,6 @@ bool AppController::addCalibrationDatasetFromPaths(
     setStatus(QString::fromStdString(scan.error));
     return false;
   }
-  clc::erase_placeholder_calibration_datasets(session_);
   const std::string id = clc::dataset_id_from_first_scan(scan.paths);
   if (!clc::calibration_dataset_id_unique(session_, id)) {
     setStatus(
@@ -1048,12 +1284,6 @@ bool AppController::addCalibrationDatasetFromPaths(
             "Dataset id '%1' already exists (duplicate first-scan timestamp)")
             .arg(QString::fromStdString(id)));
     return false;
-  }
-
-  if (!intrinsics_path.isEmpty()) {
-    if (!loadIntrinsicsFile(intrinsics_path)) {
-      return false;
-    }
   }
 
   clc::DatasetEntry entry;
@@ -1081,6 +1311,7 @@ bool AppController::addCalibrationDatasetFromPaths(
     setStatus(QString::fromStdString(image_time_err));
     return false;
   }
+  if (!ensureDatasetIntrinsics(intrinsics_path)) return false;
 
   session_.calibration_datasets.erase(
       std::remove_if(session_.calibration_datasets.begin(),
@@ -1110,16 +1341,36 @@ bool AppController::addCalibrationDatasetFromPaths(
 
 /// AppController::removeActiveCalibrationDataset implementation.
 void AppController::removeActiveCalibrationDataset() {
+  if (worker_running_) return;
   if (session_.calibration_datasets.empty()) {
     return;
   }
   rememberActiveScanMask();
   logDatasetCatalogEntry(active_calibration_dataset_index_,
                          activeDatasetEntry(), QStringLiteral("removing"));
-  session_.calibration_datasets.erase(session_.calibration_datasets.begin() +
-                                      active_calibration_dataset_index_);
+  const auto recording_id = activeDatasetEntry().recording_id;
+  const auto previous_datasets = session_.calibration_datasets;
+  if (recording_id.empty()) {
+    session_.calibration_datasets.erase(session_.calibration_datasets.begin() +
+                                        active_calibration_dataset_index_);
+  } else {
+    auto& datasets = session_.calibration_datasets;
+    datasets.erase(std::remove_if(datasets.begin(), datasets.end(), [&](const auto& dataset) {
+      return dataset.recording_id == recording_id;
+    }), datasets.end());
+    session_.recordings.erase(std::remove_if(session_.recordings.begin(), session_.recordings.end(),
+        [&](const auto& recording) { return recording.id == recording_id; }), session_.recordings.end());
+    recording_cloud_cache_.erase(recording_id);
+  }
   clc::erase_placeholder_calibration_datasets(session_);
-  clearCalibrationFusedCloudMemoryCache();
+  if (session_.calibration_datasets.empty()) {
+    image_mask_pixels_by_dataset_.clear();
+    image_mask_ops_by_dataset_.clear();
+  } else {
+    ensureImageMaskStorage();
+  }
+  if (recording_id.empty()) clearCalibrationFusedCloudMemoryCache();
+  else reindexCalibrationCloudCache(previous_datasets);
   clearFusedCloudCache();
   pending_correspondence_3d_.reset();
   pending_correspondence_2d_.reset();
@@ -1152,6 +1403,7 @@ void AppController::removeActiveCalibrationDataset() {
   emit scanTimeChanged();
   syncActiveDatasetFusionToSession();
   refreshActiveDatasetVisuals();
+  emit imageMaskChanged();
   emit correspondencesChanged();
 }
 
@@ -1164,6 +1416,61 @@ void AppController::syncActiveDatasetFusionToSession() {
   session_.fusion_params = ds.fusion_params;
   session_.scan_time = ds.scan_time;
   session_.fusion_params.scan_time = ds.scan_time;
+}
+
+void AppController::updateRecordingSettings() {
+  if (main_work_tab_ == 3 || session_.calibration_datasets.empty()) return;
+  const auto& active = activeDatasetEntry();
+  if (active.recording_id.empty()) return;
+  const std::string id = active.recording_id;
+  const auto params = active.fusion_params;
+  const auto scan_time = active.scan_time;
+  auto recording = std::find_if(session_.recordings.begin(), session_.recordings.end(),
+      [&](const clc::RecordingEntry& value) { return value.id == id; });
+  if (recording == session_.recordings.end()) return;
+  recording->fusion_params = params;
+  recording->fusion_complete = false;
+  recording->scan_poses.clear();
+  recording->fused_cloud_path.clear();
+  recording_cloud_cache_.erase(id);
+  for (auto& dataset : session_.calibration_datasets) {
+    if (dataset.recording_id == id) {
+      dataset.fusion_params = params;
+      dataset.scan_time = scan_time;
+      dataset.fusion_complete = false;
+      dataset.fused_cloud_path.clear();
+    }
+  }
+  clearFusedCloudCache();
+  uploadActiveDatasetPreviewScanToViewer();
+  emit calibrationDatasetsChanged();
+}
+
+void AppController::invalidateRecordingsForScanMask(int width, int height) {
+  if (width <= 0 || height <= 0) return;
+  bool clear_active = false;
+  for (auto& recording : session_.recordings) {
+    if (recording.pcd_paths.empty()) continue;
+    int scan_width = 0;
+    int scan_height = 0;
+    std::string error;
+    if (!clc::read_pcd_dimensions(recording.pcd_paths.front(), scan_width, scan_height, error) ||
+        scan_width != width || scan_height != height) continue;
+    recording.fusion_complete = false;
+    recording.scan_poses.clear();
+    recording.fused_cloud_path.clear();
+    recording_cloud_cache_.erase(recording.id);
+    if (main_work_tab_ != 3 && !session_.calibration_datasets.empty() &&
+        activeDatasetEntry().recording_id == recording.id) clear_active = true;
+    for (auto& dataset : session_.calibration_datasets) {
+      if (dataset.recording_id == recording.id) {
+        dataset.fusion_complete = false;
+        dataset.fused_cloud_path.clear();
+      }
+    }
+  }
+  if (clear_active) clearFusedCloudCache();
+  emit calibrationDatasetsChanged();
 }
 
 /// AppController::correspondenceTable implementation.
@@ -1239,10 +1546,19 @@ QVariantList AppController::correspondenceTable() const {
 
 /// AppController::canComputeInitialAlignment implementation.
 bool AppController::canComputeInitialAlignment() const {
-  if (session_.camera.intrinsics.empty()) {
-    return false;
+  return initialAlignmentBlockReason().isEmpty();
+}
+
+QString AppController::initialAlignmentBlockReason() const {
+  if (session_.camera.intrinsics.size() != 4) {
+    return QStringLiteral("Load camera intrinsics to compute initial alignment.");
   }
-  return correspondenceCount() >= 3;
+  const int count = correspondenceCount();
+  if (count < 3) {
+    return QStringLiteral("Complete at least 3 image and 3D point pairs (%1 completed).")
+        .arg(count);
+  }
+  return {};
 }
 
 /// Update Selected Correspondence Row (QML property backing).
@@ -1361,7 +1677,7 @@ bool AppController::repopulateActiveDatasetPcdCatalogIfEmpty() {
   dataset.pcd_paths = scan.paths;
   clc::sync_calibration_dataset_identity(dataset);
   std::string image_time_err;
-  if (!clc::validate_dataset_image_first_scan_time(dataset, image_time_err)) {
+  if (dataset.recording_id.empty() && !clc::validate_dataset_image_first_scan_time(dataset, image_time_err)) {
     dataset.geometry_error = true;
     fusion_blocked_ = true;
     fusion_block_reason_ = QString::fromStdString(image_time_err);
@@ -1584,6 +1900,7 @@ void AppController::setViewerScalarChannel(int channel) {
 
 /// Update Fusion Voxel Resolution (QML property backing).
 void AppController::setFusionVoxelResolution(double v) {
+  if (worker_running_) return;
   if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty())) {
     auto &ds = activeDatasetEntry();
     if (qFuzzyCompare(ds.fusion_params.voxel_resolution, v)) {
@@ -1596,11 +1913,13 @@ void AppController::setFusionVoxelResolution(double v) {
   } else {
     session_.fusion_params.voxel_resolution = v;
   }
+  updateRecordingSettings();
   emit fusionParamsChanged();
 }
 
 /// Update Fusion Num Threads (QML property backing).
 void AppController::setFusionNumThreads(int n) {
+  if (worker_running_) return;
   const int clamped = std::max(1, n);
   if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty())) {
     auto &ds = activeDatasetEntry();
@@ -1614,11 +1933,13 @@ void AppController::setFusionNumThreads(int n) {
   } else {
     session_.fusion_params.num_threads = clamped;
   }
+  updateRecordingSettings();
   emit fusionParamsChanged();
 }
 
 /// Update Fusion Max Correspondence (QML property backing).
 void AppController::setFusionMaxCorrespondence(double v) {
+  if (worker_running_) return;
   if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty())) {
     auto &ds = activeDatasetEntry();
     if (qFuzzyCompare(ds.fusion_params.max_correspondence_distance, v)) {
@@ -1632,11 +1953,13 @@ void AppController::setFusionMaxCorrespondence(double v) {
   } else {
     session_.fusion_params.max_correspondence_distance = v;
   }
+  updateRecordingSettings();
   emit fusionParamsChanged();
 }
 
 /// Update Fusion KNeighbors (QML property backing).
 void AppController::setFusionKNeighbors(int n) {
+  if (worker_running_) return;
   const int clamped = std::max(2, n);
   if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty())) {
     auto &ds = activeDatasetEntry();
@@ -1650,11 +1973,13 @@ void AppController::setFusionKNeighbors(int n) {
   } else {
     session_.fusion_params.k_neighbors = clamped;
   }
+  updateRecordingSettings();
   emit fusionParamsChanged();
 }
 
 /// Update Fusion Backend (QML property backing).
 void AppController::setFusionBackend(int backend) {
+  if (worker_running_) return;
   const auto value = backend == 1
                          ? glim_cloud_fusion::FusionBackend::GlimSlam
                          : glim_cloud_fusion::FusionBackend::CtIntegrator;
@@ -1670,11 +1995,13 @@ void AppController::setFusionBackend(int backend) {
   } else {
     session_.fusion_params.backend = value;
   }
+  updateRecordingSettings();
   emit fusionParamsChanged();
 }
 
 /// Update Fusion Target Num Points (QML property backing).
 void AppController::setFusionTargetNumPoints(int n) {
+  if (worker_running_) return;
   const int clamped = std::max(100, n);
   if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty())) {
     auto &ds = activeDatasetEntry();
@@ -1688,11 +2015,13 @@ void AppController::setFusionTargetNumPoints(int n) {
   } else {
     session_.fusion_params.target_num_points = clamped;
   }
+  updateRecordingSettings();
   emit fusionParamsChanged();
 }
 
 /// Update Fusion Min Distance (QML property backing).
 void AppController::setFusionMinDistance(double v) {
+  if (worker_running_) return;
   if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty())) {
     auto &ds = activeDatasetEntry();
     if (qFuzzyCompare(ds.fusion_params.min_distance, v)) {
@@ -1705,11 +2034,13 @@ void AppController::setFusionMinDistance(double v) {
   } else {
     session_.fusion_params.min_distance = v;
   }
+  updateRecordingSettings();
   emit fusionParamsChanged();
 }
 
 /// Update Fusion Integrator Ivox Resolution (QML property backing).
 void AppController::setFusionIntegratorIvoxResolution(double v) {
+  if (worker_running_) return;
   if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty())) {
     auto &ds = activeDatasetEntry();
     if (qFuzzyCompare(ds.fusion_params.integrator_ivox_resolution, v)) {
@@ -1723,11 +2054,13 @@ void AppController::setFusionIntegratorIvoxResolution(double v) {
   } else {
     session_.fusion_params.integrator_ivox_resolution = v;
   }
+  updateRecordingSettings();
   emit fusionParamsChanged();
 }
 
 /// Update Fusion Integrator Ivox Min Points Dist (QML property backing).
 void AppController::setFusionIntegratorIvoxMinPointsDist(double v) {
+  if (worker_running_) return;
   if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty())) {
     auto &ds = activeDatasetEntry();
     if (qFuzzyCompare(ds.fusion_params.integrator_ivox_min_points_dist, v)) {
@@ -1741,11 +2074,13 @@ void AppController::setFusionIntegratorIvoxMinPointsDist(double v) {
   } else {
     session_.fusion_params.integrator_ivox_min_points_dist = v;
   }
+  updateRecordingSettings();
   emit fusionParamsChanged();
 }
 
 /// Update Fusion Ivox Resolution (QML property backing).
 void AppController::setFusionIvoxResolution(double v) {
+  if (worker_running_) return;
   if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty())) {
     auto &ds = activeDatasetEntry();
     if (qFuzzyCompare(ds.fusion_params.ivox_resolution, v)) {
@@ -1758,11 +2093,13 @@ void AppController::setFusionIvoxResolution(double v) {
   } else {
     session_.fusion_params.ivox_resolution = v;
   }
+  updateRecordingSettings();
   emit fusionParamsChanged();
 }
 
 /// Update Fusion Lm Max Iterations (QML property backing).
 void AppController::setFusionLmMaxIterations(int n) {
+  if (worker_running_) return;
   const int clamped = std::max(1, n);
   if ((main_work_tab_ == 3 || !session_.calibration_datasets.empty())) {
     auto &ds = activeDatasetEntry();
@@ -1776,6 +2113,7 @@ void AppController::setFusionLmMaxIterations(int n) {
   } else {
     session_.fusion_params.lm_max_iterations = clamped;
   }
+  updateRecordingSettings();
   emit fusionParamsChanged();
 }
 
@@ -1951,12 +2289,29 @@ void AppController::clearCalibrationFusedCloudMemoryCache() {
   calibration_fused_cloud_memory_cache_.clear();
 }
 
+void AppController::reindexCalibrationCloudCache(const std::vector<clc::DatasetEntry>& previous) {
+  decltype(calibration_fused_cloud_memory_cache_) reindexed;
+  for (auto& [old_index, cloud] : calibration_fused_cloud_memory_cache_) {
+    if (old_index < 0 || old_index >= static_cast<int>(previous.size())) continue;
+    const auto& id = previous[old_index].id;
+    const auto it = std::find_if(session_.calibration_datasets.begin(), session_.calibration_datasets.end(),
+        [&](const auto& dataset) { return dataset.id == id && dataset.recording_id.empty(); });
+    if (it != session_.calibration_datasets.end()) {
+      reindexed.emplace(static_cast<int>(it - session_.calibration_datasets.begin()), std::move(cloud));
+    }
+  }
+  calibration_fused_cloud_memory_cache_ = std::move(reindexed);
+}
+
 /// AppController::stashActiveCalibrationFusedCloudInMemoryCache implementation.
 void AppController::stashActiveCalibrationFusedCloudInMemoryCache() {
   if (fused_cloud_is_inspection_ || fused_cloud_.points.empty() ||
       !fused_cloud_dataset_index_.has_value()) {
     return;
   }
+  if (*fused_cloud_dataset_index_ >= 0 &&
+      *fused_cloud_dataset_index_ < static_cast<int>(session_.calibration_datasets.size()) &&
+      !session_.calibration_datasets[*fused_cloud_dataset_index_].recording_id.empty()) return;
   calibration_fused_cloud_memory_cache_[*fused_cloud_dataset_index_] = fused_cloud_;
 }
 
@@ -2064,7 +2419,13 @@ void AppController::activateScanMaskForActiveDataset() {
   fusion_blocked_ = false;
   fusion_block_reason_.clear();
   if (!ds.cloud_directory.empty()) {
-    const auto scan = clc::scan_pcd_source(ds.cloud_directory, 0, 0);
+    clc::PcdDirectoryScan scan;
+    if (ds.recording_id.empty()) {
+      scan = clc::scan_pcd_source(ds.cloud_directory, 0, 0);
+    } else if (ds.pcd_paths.empty() ||
+               !clc::read_pcd_dimensions(ds.pcd_paths.front(), scan.reference_width, scan.reference_height, scan.error)) {
+      if (scan.error.empty()) scan.error = "recording has no scans";
+    }
     if (!scan.error.empty()) {
       fusion_blocked_ = true;
       ds.geometry_error = true;
@@ -2075,7 +2436,7 @@ void AppController::activateScanMaskForActiveDataset() {
       height = scan.reference_height;
       ds.geometry_error = false;
       std::string time_error;
-      if (!clc::validate_dataset_image_first_scan_time(ds, time_error)) {
+      if (ds.recording_id.empty() && !clc::validate_dataset_image_first_scan_time(ds, time_error)) {
         ds.geometry_error = true;
         fusion_blocked_ = true;
         fusion_block_reason_ = QString::fromStdString(time_error);
@@ -2205,7 +2566,7 @@ void AppController::syncColorModelFromSession() {
 }
 
 /// AppController::reprojectViewerCameraRgb implementation.
-void AppController::reprojectViewerCameraRgb() {
+void AppController::reprojectViewerCameraRgb(bool geometry_changed) {
   auto *item = qobject_cast<psiviz::PointCloudItem *>(viewer_);
   if (!item || viewer_positions_.isEmpty()) {
     return;
@@ -2225,7 +2586,7 @@ void AppController::reprojectViewerCameraRgb() {
   item->setScalarMax(viewer_colormap_max_);
   const int point_count = viewer_positions_.size() / 3;
   const bool same_geometry =
-      item->hasPointCloudContent() &&
+      !geometry_changed && item->hasPointCloudContent() &&
       item->pointCloudPointCount() == static_cast<std::uint64_t>(point_count);
   if (same_geometry) {
     item->updatePointCloudScalarsAndColors(viewer_scalars_, viewer_rgb_);
@@ -2233,6 +2594,30 @@ void AppController::reprojectViewerCameraRgb() {
     item->setPointCloudData(viewer_positions_, viewer_scalars_, viewer_rgb_);
   }
   syncCorrespondenceMarkers();
+}
+
+const clc::RecordingEntry* AppController::recordingForDataset(const clc::DatasetEntry& dataset) const {
+  if (dataset.recording_id.empty()) return nullptr;
+  const auto it = std::find_if(session_.recordings.begin(), session_.recordings.end(),
+      [&](const clc::RecordingEntry& recording) { return recording.id == dataset.recording_id; });
+  return it == session_.recordings.end() ? nullptr : &*it;
+}
+
+bool AppController::recordingDatasetPose(const clc::DatasetEntry& dataset, clc::Mat4d& world_from_lidar,
+                                         std::string& error) const {
+  const auto* recording = recordingForDataset(dataset);
+  if (!recording) {
+    error = "recording is missing for dataset: " + dataset.id;
+    return false;
+  }
+  clc::ScanAssociation association;
+  const auto mode = dataset.interpolate_pose ? clc::PoseAssociationMode::Interpolate : clc::PoseAssociationMode::ClosestScan;
+  if (!clc::associate_image_with_scans(dataset.image_path, recording->pcd_paths, mode, association, error)) return false;
+  if (association.before != dataset.scan_before || association.after != dataset.scan_after) {
+    error = "recording scan association changed for dataset: " + dataset.id;
+    return false;
+  }
+  return clc::associated_scan_pose(association, recording->scan_poses, world_from_lidar, error);
 }
 
 /// Construct Alignment Input from current session state.
@@ -2312,10 +2697,29 @@ bool AppController::buildAlignmentInput(clc::AlignmentInput &input,
       error = "failed to load dataset image: " + ds.image_path;
       return false;
     }
-    glim_cloud_fusion::DensePointCloud dense;
-    if (!load_fused_for_dataset(ds_index, ds, dense)) {
-      error = "fused cloud missing for dataset: " + ds.id;
-      return false;
+    vlcal::FrameCPU::Ptr frame;
+    if (!ds.recording_id.empty()) {
+      const auto* recording = recordingForDataset(ds);
+      clc::Mat4d world_from_lidar;
+      if (!recording || !recordingDatasetPose(ds, world_from_lidar, error)) return false;
+      auto& cached_cloud = recording_cloud_cache_[recording->id];
+      if (!cached_cloud) {
+        cached_cloud = std::make_shared<glim_cloud_fusion::DensePointCloud>();
+        if (!clc::load_fused_dense_pcd(recording->fused_cloud_path, *cached_cloud, error)) {
+          recording_cloud_cache_.erase(recording->id);
+          return false;
+        }
+      }
+      auto transformed_cloud = *cached_cloud;
+      clc::transform_dense_cloud_from_world(transformed_cloud, world_from_lidar);
+      frame = clc::dense_cloud_to_nid_frame(transformed_cloud);
+    } else {
+      glim_cloud_fusion::DensePointCloud dense;
+      if (!load_fused_for_dataset(ds_index, ds, dense)) {
+        error = "fused cloud missing for dataset: " + ds.id;
+        return false;
+      }
+      frame = clc::dense_cloud_to_nid_frame(dense);
     }
     std::vector<std::uint8_t> image_mask;
     if (!resolveImageMaskForAlignment(ds_index, ds, img.cols, img.rows, image_mask, error)) {
@@ -2323,7 +2727,7 @@ bool AppController::buildAlignmentInput(clc::AlignmentInput &input,
     }
     input.images.push_back(img);
     input.image_masks.push_back(std::move(image_mask));
-    input.clouds.push_back(clc::dense_cloud_to_nid_frame(dense));
+    input.clouds.push_back(frame);
     qCInfo(lcClcOptimization).noquote()
         << QStringLiteral(
                "alignment input: include dataset[%1] id=%2 image=%3 "
@@ -2331,7 +2735,7 @@ bool AppController::buildAlignmentInput(clc::AlignmentInput &input,
                .arg(ds_index)
                .arg(QString::fromStdString(ds.id))
                .arg(QString::fromStdString(ds.image_path))
-               .arg(static_cast<qulonglong>(dense.points.size()));
+               .arg(static_cast<qulonglong>(frame->size()));
   }
   if (input.images.empty()) {
     error = "no ready calibration datasets for alignment";
@@ -2562,12 +2966,14 @@ void AppController::commitMaskPolygon(const QVariantList &nativeVertices) {
 
 /// AppController::applyPendingMaskKeep implementation.
 void AppController::applyPendingMaskKeep() {
+  if (worker_running_) return;
   if (!mask_polygon_pending_) {
     return;
   }
   mask_ops_.push_back({pending_mask_polygon_, true});
   pending_mask_polygon_ = {};
   setMaskPolygonPending(false);
+  invalidateRecordingsForScanMask(maskRasterWidth(), maskRasterHeight());
   rebuildMaskFromOps();
   setStatus(QStringLiteral("Mask updated (keep region, %1 ops)")
                 .arg(static_cast<int>(mask_ops_.size())));
@@ -2575,12 +2981,14 @@ void AppController::applyPendingMaskKeep() {
 
 /// AppController::applyPendingMaskRemove implementation.
 void AppController::applyPendingMaskRemove() {
+  if (worker_running_) return;
   if (!mask_polygon_pending_) {
     return;
   }
   mask_ops_.push_back({pending_mask_polygon_, false});
   pending_mask_polygon_ = {};
   setMaskPolygonPending(false);
+  invalidateRecordingsForScanMask(maskRasterWidth(), maskRasterHeight());
   rebuildMaskFromOps();
   setStatus(QStringLiteral("Mask updated (remove region, %1 ops)")
                 .arg(static_cast<int>(mask_ops_.size())));
@@ -2635,6 +3043,8 @@ void AppController::discardPendingMaskPolygon() {
 
 /// Reset Mask to empty defaults.
 void AppController::clearMask() {
+  if (worker_running_) return;
+  invalidateRecordingsForScanMask(maskRasterWidth(), maskRasterHeight());
   mask_ops_.clear();
   pending_mask_polygon_ = {};
   setMaskPolygonPending(false);
@@ -2683,6 +3093,7 @@ bool AppController::saveMask() {
 
 /// Load Mask from disk or session.
 bool AppController::loadMask() {
+  if (worker_running_) return {};
   const int w = session_.reference_scan_width;
   const int h = session_.reference_scan_height;
   if (w <= 0 || h <= 0) {
@@ -2702,6 +3113,7 @@ bool AppController::loadMask() {
     setStatus(QString::fromStdString(error));
     return false;
   }
+  invalidateRecordingsForScanMask(w, h);
   mask_ops_.clear();
   setMaskPolygonPending(false);
   session_.global_mask.path = path.toStdString();
@@ -2715,6 +3127,7 @@ bool AppController::loadMask() {
 
 /// AppController::browseMaskFile implementation.
 QString AppController::browseMaskFile() {
+  if (worker_running_) return {};
   const QString file = QFileDialog::getOpenFileName(
       nullptr, QStringLiteral("Load mask PNG"), session_directory_,
       QStringLiteral("PNG mask (*.png)"));
@@ -2733,6 +3146,7 @@ QString AppController::browseMaskFile() {
     setStatus(QString::fromStdString(error));
     return QString();
   }
+  invalidateRecordingsForScanMask(w, h);
   mask_ops_.clear();
   setMaskPolygonPending(false);
   session_.global_mask.path = file.toStdString();
@@ -2758,8 +3172,8 @@ QString sanitizedDatasetIdForFilename(const std::string& id) {
 }
 
 QString defaultImageMaskPathInSession(const QString& session_dir, const std::string& dataset_id) {
-  return session_dir + QStringLiteral("image_mask_") +
-         sanitizedDatasetIdForFilename(dataset_id) + QStringLiteral(".png");
+  return QDir(session_dir).filePath(QStringLiteral("image_mask_") +
+         sanitizedDatasetIdForFilename(dataset_id) + QStringLiteral(".png"));
 }
 
 /// Default fused dense PCD path beside the session file (matches post-fusion export naming).
@@ -2769,7 +3183,7 @@ QString defaultFusedCloudPathInSession(const QString& session_dir, const std::st
       inspection ? QStringLiteral("fused_inspection_") : QStringLiteral("fused_");
   const QString id =
       dataset_id.empty() ? QStringLiteral("dataset") : QString::fromStdString(dataset_id);
-  return session_dir + prefix + id + QStringLiteral(".pcd");
+  return QDir(session_dir).filePath(prefix + id + QStringLiteral(".pcd"));
 }
 
 /// Resolve an on-disk image mask for a dataset (session folder, then stored path).
@@ -2792,9 +3206,6 @@ QString resolveGlobalMaskFilePath(const QString& session_dir, const clc::GlobalM
 
 QString resolveImageMaskFilePath(const QString& session_dir, const clc::DatasetEntry& ds) {
   const QString by_id = defaultImageMaskPathInSession(session_dir, ds.id);
-  if (QFileInfo::exists(by_id)) {
-    return QFileInfo(by_id).absoluteFilePath();
-  }
   if (ds.image_mask.path.empty()) {
     return {};
   }
@@ -2802,9 +3213,12 @@ QString resolveImageMaskFilePath(const QString& session_dir, const clc::DatasetE
   if (QFileInfo::exists(stored)) {
     return stored;
   }
-  const QString beside = session_dir + QFileInfo(stored).fileName();
+  const QString beside = QDir(session_dir).filePath(QFileInfo(stored).fileName());
   if (QFileInfo::exists(beside)) {
     return QFileInfo(beside).absoluteFilePath();
+  }
+  if (QFileInfo::exists(by_id)) {
+    return QFileInfo(by_id).absoluteFilePath();
   }
   return {};
 }
@@ -2812,8 +3226,41 @@ QString resolveImageMaskFilePath(const QString& session_dir, const clc::DatasetE
 }  // namespace
 
 void AppController::ensureImageMaskStorage() {
-  image_mask_ops_by_dataset_.resize(1);
-  image_mask_pixels_by_dataset_.resize(1);
+  const auto& datasets = session_.calibration_datasets;
+  if (datasets.empty()) return;
+  const auto active = std::clamp(active_calibration_dataset_index_, 0, static_cast<int>(datasets.size()) - 1);
+  const auto source = image_mask_pixels_by_dataset_.find(datasets[active].id);
+  const auto inherited = source == image_mask_pixels_by_dataset_.end() ? std::vector<std::uint8_t>{} : source->second;
+  const auto source_meta = datasets[active].image_mask;
+  for (auto& dataset : session_.calibration_datasets) {
+    auto inserted = image_mask_pixels_by_dataset_.try_emplace(dataset.id);
+    if (inserted.second && dataset.image_mask.path.empty() && !inherited.empty()) {
+      inserted.first->second = inherited;
+      dataset.image_mask = source_meta;
+      dataset.image_mask.path.clear();
+    }
+    image_mask_ops_by_dataset_.try_emplace(dataset.id);
+  }
+  for (auto it = image_mask_pixels_by_dataset_.begin(); it != image_mask_pixels_by_dataset_.end();) {
+    const bool present = std::any_of(datasets.begin(), datasets.end(), [&](const auto& ds) { return ds.id == it->first; });
+    if (!present) {
+      image_mask_ops_by_dataset_.erase(it->first);
+      it = image_mask_pixels_by_dataset_.erase(it);
+    } else ++it;
+  }
+}
+
+void AppController::copyImageMaskToUninitializedDatasets() {
+  if (session_.calibration_datasets.empty()) return;
+  const auto& source = activeDatasetEntry();
+  const auto pixels = image_mask_pixels_by_dataset_[source.id];
+  if (pixels.empty()) return;
+  for (auto& ds : session_.calibration_datasets) {
+    if (ds.id == source.id || !image_mask_pixels_by_dataset_[ds.id].empty() || !ds.image_mask.path.empty()) continue;
+    image_mask_pixels_by_dataset_[ds.id] = pixels;
+    ds.image_mask = source.image_mask;
+    ds.image_mask.path.clear();
+  }
 }
 
 bool AppController::imageDimensionsForDataset(int dataset_index, int& width,
@@ -2849,29 +3296,20 @@ bool AppController::imageMaskRasterSizeForDataset(int dataset_index, int& width,
 }
 
 void AppController::reloadImageMaskForDataset(int dataset_index) {
-  ensureImageMaskStorage();
-  auto& pixels = image_mask_pixels_by_dataset_[0];
+  if (dataset_index < 0 || dataset_index >= static_cast<int>(session_.calibration_datasets.size())) return;
+  auto& ds = session_.calibration_datasets[static_cast<std::size_t>(dataset_index)];
+  auto& pixels = image_mask_pixels_by_dataset_[ds.id];
   pixels.clear();
-  image_mask_ops_by_dataset_[0].clear();
-  auto& meta = session_.image_mask;
-  if (meta.path.empty()) {
-    for (const auto& ds : session_.calibration_datasets) {
-      if (ds.image_mask.path.empty()) continue;
-      const QString legacy = resolveImageMaskFilePath(session_directory_, ds);
-      if (!legacy.isEmpty()) {
-        meta = ds.image_mask;
-        meta.path = legacy.toStdString();
-        break;
-      }
-    }
-  }
-  int w = meta.width;
-  int h = meta.height;
+  image_mask_ops_by_dataset_[ds.id].clear();
+  auto& meta = ds.image_mask;
+  if (meta.path.empty() && !session_.image_mask.path.empty()) meta = session_.image_mask;
+  if (meta.path.empty()) return;
+  int w = meta.width, h = meta.height;
   if ((w <= 0 || h <= 0) && !imageDimensionsForDataset(dataset_index, w, h)) return;
-  QString path = QString::fromStdString(meta.path);
-  const QString beside = session_directory_ + QFileInfo(path).fileName();
-  if (!path.isEmpty() && !QFileInfo::exists(path) && QFileInfo::exists(beside)) path = beside;
-  if (path.isEmpty()) return;
+  QString path = resolveImageMaskFilePath(session_directory_, ds);
+  if (path.isEmpty()) path = QString::fromStdString(meta.path);
+  const QString beside = QDir(session_directory_).filePath(QFileInfo(path).fileName());
+  if (!QFileInfo::exists(path) && QFileInfo::exists(beside)) path = beside;
   std::string error;
   if (!clc::load_mask_png(path.toStdString(), w, h, pixels, error)) {
     qCWarning(lcClcDataset).noquote() << QStringLiteral("image mask reload failed: %1").arg(QString::fromStdString(error));
@@ -2884,15 +3322,17 @@ void AppController::reloadImageMaskForDataset(int dataset_index) {
 
 void AppController::persistCalibrationImageMasksToSessionDir(const QString& dir) {
   ensureImageMaskStorage();
-  auto& meta = session_.image_mask;
-  const auto& pixels = image_mask_pixels_by_dataset_[0];
-  if (pixels.empty()) return;
-  const QString path = QDir(dir).filePath(QStringLiteral("image_mask.png"));
-  if (clc::save_mask_png(path.toStdString(), meta.width, meta.height, pixels)) {
-    meta.path = QFileInfo(path).absoluteFilePath().toStdString();
-  } else {
-    qCWarning(lcClcDataset) << "failed to write shared image mask";
+  for (auto& ds : session_.calibration_datasets) {
+    const auto& pixels = image_mask_pixels_by_dataset_[ds.id];
+    if (pixels.empty()) continue;
+    const QString path = defaultImageMaskPathInSession(dir, ds.id);
+    if (clc::save_mask_png(path.toStdString(), ds.image_mask.width, ds.image_mask.height, pixels)) {
+      ds.image_mask.path = QFileInfo(path).absoluteFilePath().toStdString();
+    } else {
+      qCWarning(lcClcDataset) << "failed to write image mask for" << QString::fromStdString(ds.id);
+    }
   }
+  session_.image_mask = {};
 }
 
 void AppController::persistFusedCloudsToSessionDir(const QString& dir) {
@@ -2932,6 +3372,7 @@ void AppController::persistFusedCloudsToSessionDir(const QString& dir) {
       };
 
   const auto persist_dataset = [&](clc::DatasetEntry& ds, int dataset_index, bool inspection) {
+    if (!inspection && !ds.recording_id.empty()) return;
     if (!inspection && clc::calibration_dataset_is_placeholder(ds)) {
       return;
     }
@@ -3003,13 +3444,13 @@ void AppController::persistFusedCloudsToSessionDir(const QString& dir) {
 }
 
 QString AppController::imageMaskPath() const {
-  return QString::fromStdString(session_.image_mask.path);
+  return QString::fromStdString(activeDatasetEntry().image_mask.path);
 }
 
 bool AppController::imageMaskActive() const {
-  if (image_mask_pixels_by_dataset_.empty()) return false;
-  const auto& pixels = image_mask_pixels_by_dataset_[0];
-  return std::any_of(pixels.begin(), pixels.end(), [](std::uint8_t v) { return v != 255; });
+  const auto it = image_mask_pixels_by_dataset_.find(activeDatasetEntry().id);
+  if (it == image_mask_pixels_by_dataset_.end()) return false;
+  return std::any_of(it->second.begin(), it->second.end(), [](std::uint8_t v) { return v != 255; });
 }
 
 int AppController::imageMaskRasterWidth() const {
@@ -3042,9 +3483,11 @@ QByteArray AppController::imageMaskPreview() const {
   }
   const std::size_t n = static_cast<std::size_t>(w * h);
   std::vector<std::uint8_t> preview;
-  if (!image_mask_pixels_by_dataset_.empty() && session_.image_mask.width == w &&
-      session_.image_mask.height == h && image_mask_pixels_by_dataset_[0].size() == n) {
-    preview = image_mask_pixels_by_dataset_[0];
+  const auto& ds = activeDatasetEntry();
+  const auto it = image_mask_pixels_by_dataset_.find(ds.id);
+  if (it != image_mask_pixels_by_dataset_.end() && ds.image_mask.width == w &&
+      ds.image_mask.height == h && it->second.size() == n) {
+    preview = it->second;
   }
   if (preview.empty()) {
     preview.assign(n, 255);
@@ -3068,11 +3511,11 @@ void AppController::rebuildImageMaskFromOps(int dataset_index) {
   ensureImageMaskStorage();
   int w = 0, h = 0;
   if (!imageMaskRasterSizeForDataset(dataset_index, w, h)) return;
-  auto& ops = image_mask_ops_by_dataset_[0];
-  auto& pixels = image_mask_pixels_by_dataset_[0];
+  auto& ops = image_mask_ops_by_dataset_[activeDatasetEntry().id];
+  auto& pixels = image_mask_pixels_by_dataset_[activeDatasetEntry().id];
   if (ops.empty()) return;
-  if (!pixels.empty() && (session_.image_mask.width != w || session_.image_mask.height != h)) {
-    setStatus(QStringLiteral("Image dimensions do not match the shared image mask"));
+  if (!pixels.empty() && (activeDatasetEntry().image_mask.width != w || activeDatasetEntry().image_mask.height != h)) {
+    setStatus(QStringLiteral("Image dimensions do not match the dataset image mask"));
     ops.clear();
     return;
   }
@@ -3083,9 +3526,10 @@ void AppController::rebuildImageMaskFromOps(int dataset_index) {
     if (inside[i] != 0) pixels[i] = op.keep_inside ? 255 : 0;
   }
   ops.clear();
-  session_.image_mask.width = w;
-  session_.image_mask.height = h;
-  session_.image_mask.path.clear();
+  activeDatasetEntry().image_mask.width = w;
+  activeDatasetEntry().image_mask.height = h;
+  activeDatasetEntry().image_mask.path.clear();
+  copyImageMaskToUninitializedDatasets();
   emit imageMaskChanged();
 }
 
@@ -3117,13 +3561,13 @@ void AppController::applyPendingImageMaskKeep() {
   if (!image_mask_polygon_pending_) {
     return;
   }
-  if (!image_mask_pixels_by_dataset_.empty() && !image_mask_pixels_by_dataset_[0].empty() &&
-      (session_.image_mask.width != imageMaskRasterWidth() || session_.image_mask.height != imageMaskRasterHeight())) {
-    setStatus(QStringLiteral("Image dimensions do not match the shared image mask"));
+  if (!image_mask_pixels_by_dataset_.empty() && !image_mask_pixels_by_dataset_[activeDatasetEntry().id].empty() &&
+      (activeDatasetEntry().image_mask.width != imageMaskRasterWidth() || activeDatasetEntry().image_mask.height != imageMaskRasterHeight())) {
+    setStatus(QStringLiteral("Image dimensions do not match the dataset image mask"));
     return;
   }
   ensureImageMaskStorage();
-  auto& ops = image_mask_ops_by_dataset_[0];
+  auto& ops = image_mask_ops_by_dataset_[activeDatasetEntry().id];
   ops.push_back({pending_image_mask_polygon_, true});
   pending_image_mask_polygon_ = {};
   setImageMaskPolygonPending(false);
@@ -3135,13 +3579,13 @@ void AppController::applyPendingImageMaskRemove() {
   if (!image_mask_polygon_pending_) {
     return;
   }
-  if (!image_mask_pixels_by_dataset_.empty() && !image_mask_pixels_by_dataset_[0].empty() &&
-      (session_.image_mask.width != imageMaskRasterWidth() || session_.image_mask.height != imageMaskRasterHeight())) {
-    setStatus(QStringLiteral("Image dimensions do not match the shared image mask"));
+  if (!image_mask_pixels_by_dataset_.empty() && !image_mask_pixels_by_dataset_[activeDatasetEntry().id].empty() &&
+      (activeDatasetEntry().image_mask.width != imageMaskRasterWidth() || activeDatasetEntry().image_mask.height != imageMaskRasterHeight())) {
+    setStatus(QStringLiteral("Image dimensions do not match the dataset image mask"));
     return;
   }
   ensureImageMaskStorage();
-  auto& ops = image_mask_ops_by_dataset_[0];
+  auto& ops = image_mask_ops_by_dataset_[activeDatasetEntry().id];
   ops.push_back({pending_image_mask_polygon_, false});
   pending_image_mask_polygon_ = {};
   setImageMaskPolygonPending(false);
@@ -3161,12 +3605,15 @@ void AppController::discardPendingImageMaskPolygon() {
 
 void AppController::clearImageMask() {
   ensureImageMaskStorage();
-  const std::size_t idx = 0;
+  const auto& idx = activeDatasetEntry().id;
   image_mask_ops_by_dataset_[idx].clear();
-  image_mask_pixels_by_dataset_[idx].clear();
+  const int w = imageMaskRasterWidth(), h = imageMaskRasterHeight();
+  image_mask_pixels_by_dataset_[idx].assign(static_cast<std::size_t>(w) * h, 255);
   pending_image_mask_polygon_ = {};
   setImageMaskPolygonPending(false);
-  session_.image_mask = {};
+  activeDatasetEntry().image_mask = {};
+  activeDatasetEntry().image_mask.width = w;
+  activeDatasetEntry().image_mask.height = h;
   emit imageMaskChanged();
   setStatus(QStringLiteral("Image optimization mask cleared"));
 }
@@ -3175,7 +3622,7 @@ bool AppController::saveImageMask() {
   ensureImageMaskStorage();
   const int w = imageMaskRasterWidth();
   const int h = imageMaskRasterHeight();
-  const std::size_t idx = 0;
+  const auto& idx = activeDatasetEntry().id;
   const auto& pixels = image_mask_pixels_by_dataset_[idx];
   if (w <= 0 || h <= 0 || pixels.size() != static_cast<std::size_t>(w * h)) {
     setStatus(QStringLiteral("No image mask to save (draw polygons or load a mask first)"));
@@ -3190,14 +3637,14 @@ bool AppController::saveImageMask() {
     setSessionDirectory(dir);
   }
   const QString path =
-    QDir(dir).filePath(QStringLiteral("image_mask.png"));
+    QDir(dir).filePath(QFileInfo(defaultImageMaskPathInSession(dir, activeDatasetEntry().id)).fileName());
   if (!clc::save_mask_png(path.toStdString(), w, h, pixels)) {
     setStatus(QStringLiteral("Failed to write image mask"));
     return false;
   }
-  session_.image_mask.path = path.toStdString();
-  session_.image_mask.width = w;
-  session_.image_mask.height = h;
+  activeDatasetEntry().image_mask.path = path.toStdString();
+  activeDatasetEntry().image_mask.width = w;
+  activeDatasetEntry().image_mask.height = h;
   emit imageMaskChanged();
   setStatus(QStringLiteral("Image mask saved to %1").arg(path));
   return true;
@@ -3217,16 +3664,17 @@ bool AppController::loadImageMask() {
   }
   ensureImageMaskStorage();
   std::string error;
-  auto& pixels = image_mask_pixels_by_dataset_[0];
+  auto& pixels = image_mask_pixels_by_dataset_[activeDatasetEntry().id];
   if (!clc::load_mask_png(path.toStdString(), w, h, pixels, error)) {
     setStatus(QString::fromStdString(error));
     return false;
   }
-  image_mask_ops_by_dataset_[0].clear();
+  image_mask_ops_by_dataset_[activeDatasetEntry().id].clear();
   setImageMaskPolygonPending(false);
-  session_.image_mask.path = path.toStdString();
-  session_.image_mask.width = w;
-  session_.image_mask.height = h;
+  activeDatasetEntry().image_mask.path = path.toStdString();
+  activeDatasetEntry().image_mask.width = w;
+  activeDatasetEntry().image_mask.height = h;
+  copyImageMaskToUninitializedDatasets();
   emit imageMaskChanged();
   setStatus(QStringLiteral("Image mask loaded"));
   return true;
@@ -3249,16 +3697,17 @@ QString AppController::browseImageMaskFile() {
   }
   ensureImageMaskStorage();
   std::string error;
-  auto& pixels = image_mask_pixels_by_dataset_[0];
+  auto& pixels = image_mask_pixels_by_dataset_[activeDatasetEntry().id];
   if (!clc::load_mask_png(file.toStdString(), w, h, pixels, error)) {
     setStatus(QString::fromStdString(error));
     return QString();
   }
-  image_mask_ops_by_dataset_[0].clear();
+  image_mask_ops_by_dataset_[activeDatasetEntry().id].clear();
   setImageMaskPolygonPending(false);
-  session_.image_mask.path = file.toStdString();
-  session_.image_mask.width = w;
-  session_.image_mask.height = h;
+  activeDatasetEntry().image_mask.path = file.toStdString();
+  activeDatasetEntry().image_mask.width = w;
+  activeDatasetEntry().image_mask.height = h;
+  copyImageMaskToUninitializedDatasets();
   emit imageMaskChanged();
   setStatus(QStringLiteral("Image mask loaded"));
   return file;
@@ -3286,24 +3735,23 @@ bool AppController::resolveImageMaskForAlignment(
   std::string& error) {
   mask_out.clear();
   error.clear();
+  Q_UNUSED(dataset_index);
   const std::size_t expected =
     static_cast<std::size_t>(image_cols) * static_cast<std::size_t>(image_rows);
   if (expected == 0) {
     return true;
   }
-  Q_UNUSED(dataset_index);
-  Q_UNUSED(ds);
   ensureImageMaskStorage();
-  const auto& pixels = image_mask_pixels_by_dataset_[0];
+  const auto& pixels = image_mask_pixels_by_dataset_[ds.id];
   if (pixels.empty()) {
-    if (!session_.image_mask.path.empty()) {
-      error = "shared image mask could not be loaded: " + session_.image_mask.path;
+    if (!ds.image_mask.path.empty()) {
+      error = "dataset image mask could not be loaded: " + ds.image_mask.path;
       return false;
     }
     return true;
   }
-  if (session_.image_mask.width != image_cols || session_.image_mask.height != image_rows || pixels.size() != expected) {
-    error = "image dimensions do not match the shared image mask";
+  if (ds.image_mask.width != image_cols || ds.image_mask.height != image_rows || pixels.size() != expected) {
+    error = "image dimensions do not match the dataset image mask";
     return false;
   }
   mask_out = pixels;
@@ -3320,6 +3768,14 @@ bool AppController::loadFirstReadableScan(clc::PointXYZITCloud &cloud,
   if (dataset.pcd_paths.empty()) {
     err = "no PCD files in catalog";
     return false;
+  }
+  if (!dataset.recording_id.empty()) {
+    clc::ScanAssociation association;
+    const auto mode = dataset.interpolate_pose ? clc::PoseAssociationMode::Interpolate : clc::PoseAssociationMode::ClosestScan;
+    if (!clc::associate_image_with_scans(dataset.image_path, dataset.pcd_paths, mode, association, err)) return false;
+    const auto index = association.image_stamp - association.before_stamp <= association.after_stamp - association.image_stamp
+                           ? association.before : association.after;
+    return clc::load_pcd_xyzit(dataset.pcd_paths[index], cloud, err, true);
   }
   const bool check_filename_stamp = dataset.pcd_paths.size() > 1;
   for (const auto &path : dataset.pcd_paths) {
@@ -3577,6 +4033,37 @@ void AppController::loadActiveDatasetCloudToViewer() {
     return;
   }
   auto &ds = activeDatasetEntry();
+  if (!ds.recording_id.empty()) {
+    const auto* recording = recordingForDataset(ds);
+    if (!recording || !recording->fusion_complete) {
+      uploadActiveDatasetPreviewScanToViewer();
+      return;
+    }
+    clc::Mat4d world_from_lidar;
+    std::string error;
+    if (!recordingDatasetPose(ds, world_from_lidar, error)) {
+      setStatus(QString::fromStdString(error));
+      return;
+    }
+    auto& cloud = recording_cloud_cache_[recording->id];
+    if (!cloud) {
+      cloud = std::make_shared<glim_cloud_fusion::DensePointCloud>();
+      if (!clc::load_fused_dense_pcd(recording->fused_cloud_path, *cloud, error)) {
+        recording_cloud_cache_.erase(recording->id);
+        setStatus(QString::fromStdString(error));
+        return;
+      }
+    }
+    fused_cloud_ = *cloud;
+    clc::transform_dense_cloud_from_world(fused_cloud_, world_from_lidar);
+    fused_cloud_dataset_index_ = active_calibration_dataset_index_;
+    fused_cloud_is_inspection_ = false;
+    setPointCount(static_cast<int>(fused_cloud_.points.size()));
+    uploadFusedCloudToViewer();
+    reprojectViewerCameraRgb();
+    refreshViewerAnnotationState();
+    return;
+  }
   if (fusedCloudBelongsToActiveContext() && !fused_cloud_.points.empty()) {
     uploadFusedCloudToViewer();
     reprojectViewerCameraRgb();
@@ -3629,6 +4116,7 @@ void AppController::emitSessionUiState() {
 
 /// Load a session from a directory and refresh all UI state.
 bool AppController::loadSession(const QString &directory) {
+  if (worker_running_) return false;
   const QString dir = normalizedDirectoryPath(directory);
   if (dir.isEmpty()) {
     setStatus(QStringLiteral("Session directory is empty"));
@@ -3653,6 +4141,7 @@ bool AppController::loadSession(const QString &directory) {
     return false;
   }
   session_ = std::move(loaded);
+  recording_cloud_cache_.clear();
   inspection_fused_cloud_memory_cache_.clear();
   active_inspection_dataset_index_ = std::max(0, std::min(active_inspection_dataset_index_, static_cast<int>(session_.inspection_datasets.size()) - 1));
   clc::prune_placeholder_calibration_datasets(session_);
@@ -3732,7 +4221,8 @@ bool AppController::loadSession(const QString &directory) {
   ensureImageMaskStorage();
   pending_image_mask_polygon_ = {};
   setImageMaskPolygonPending(false);
-  reloadImageMaskForDataset(active_calibration_dataset_index_);
+  for (int i = 0; i < static_cast<int>(session_.calibration_datasets.size()); ++i) reloadImageMaskForDataset(i);
+  session_.image_mask = {};
   emit imageMaskChanged();
   active_calibration_dataset_index_ = 0;
   emit calibrationDatasetsChanged();
@@ -3746,6 +4236,7 @@ bool AppController::loadSession(const QString &directory) {
 
 /// Write session.yaml and related paths to a directory.
 bool AppController::saveSession(const QString &directory) {
+  if (worker_running_) return false;
   const QString dir = normalizedDirectoryPath(
       directory.isEmpty() ? session_directory_ : directory);
   if (dir.isEmpty()) {
@@ -3769,10 +4260,55 @@ bool AppController::saveSession(const QString &directory) {
   }
   rememberActiveScanMask();
   persistCalibrationImageMasksToSessionDir(dir);
+  for (auto& recording : session_.recordings) {
+    if (!recording.fusion_complete) continue;
+    auto cached = recording_cloud_cache_.find(recording.id);
+    if (cached == recording_cloud_cache_.end()) {
+      auto cloud = std::make_shared<glim_cloud_fusion::DensePointCloud>();
+      std::string error;
+      if (!clc::load_fused_dense_pcd(recording.fused_cloud_path, *cloud, error)) {
+        setStatus(QString::fromStdString(error));
+        return false;
+      }
+      cached = recording_cloud_cache_.emplace(recording.id, std::move(cloud)).first;
+    }
+    const QFileInfo current(QString::fromStdString(recording.fused_cloud_path));
+    if (recording.fused_cloud_path.empty() || !current.exists() || current.absolutePath() != QDir(dir).absolutePath()) {
+      const auto artifact_id = recording.id + "-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+      const auto target = QFileInfo(defaultFusedCloudPathInSession(dir, artifact_id, false)).absoluteFilePath();
+      std::string error;
+      if (!clc::save_dense_pcd(target.toStdString(), *cached->second, error)) {
+        setStatus(QString::fromStdString(error));
+        return false;
+      }
+      recording.fused_cloud_path = target.toStdString();
+    }
+    for (auto& dataset : session_.calibration_datasets) {
+      if (dataset.recording_id == recording.id) dataset.fused_cloud_path = recording.fused_cloud_path;
+    }
+  }
   persistFusedCloudsToSessionDir(dir);
   const QString path = dir + QStringLiteral("/session.yaml");
-  if (!clc::save_session(path.toStdString(), session_)) {
+  const QString temporary = path + QStringLiteral(".") + QUuid::createUuid().toString(QUuid::WithoutBraces) + QStringLiteral(".tmp");
+  if (!clc::save_session(temporary.toStdString(), session_)) {
+    QFile::remove(temporary);
     setStatus(QStringLiteral("Failed to save session to %1").arg(path));
+    return false;
+  }
+  QFile source(temporary);
+  QSaveFile destination(path);
+  if (!source.open(QIODevice::ReadOnly) || !destination.open(QIODevice::WriteOnly)) {
+    QFile::remove(temporary);
+    setStatus(QStringLiteral("Failed to replace session file"));
+    return false;
+  }
+  const QByteArray contents = source.readAll();
+  const bool saved = source.error() == QFileDevice::NoError && destination.write(contents) == contents.size() &&
+                     destination.commit();
+  source.close();
+  QFile::remove(temporary);
+  if (!saved) {
+    setStatus(QStringLiteral("Failed to replace session file"));
     return false;
   }
   setStatus(QStringLiteral("Session saved"));
@@ -3781,6 +4317,7 @@ bool AppController::saveSession(const QString &directory) {
 
 /// AppController::browseSessionDirectory implementation.
 QString AppController::browseSessionDirectory() {
+  if (worker_running_) return session_directory_;
   const QString dir = QFileDialog::getExistingDirectory(
       nullptr, QStringLiteral("Session directory"), session_directory_);
   if (!dir.isEmpty()) {
@@ -3828,11 +4365,17 @@ bool AppController::loadIntrinsicsFile(const QString &path) {
     return false;
   }
   std::string error;
-  if (!clc::load_camera_intrinsics_file(normalized.toStdString(),
-                                        session_.camera, error)) {
-    setStatus(QString::fromStdString(error));
+  clc::CameraIntrinsics camera;
+  try {
+    if (!clc::load_camera_intrinsics_file(normalized.toStdString(), camera, error)) {
+      setStatus(QString::fromStdString(error));
+      return false;
+    }
+  } catch (const std::exception& exception) {
+    setStatus(QString::fromUtf8(exception.what()));
     return false;
   }
+  session_.camera = std::move(camera);
   session_.intrinsics_path = normalized.toStdString();
   setStatus(QStringLiteral("Intrinsics loaded (%1)")
                 .arg(QString::fromStdString(session_.camera.model)));
@@ -3841,6 +4384,23 @@ bool AppController::loadIntrinsicsFile(const QString &path) {
              .arg(normalized)
              .arg(QString::fromStdString(session_.camera.model));
   emit sessionPathsChanged();
+  emit correspondencesChanged();
+  emit calibrationDatasetsChanged();
+  refreshViewerAnnotationState();
+  return true;
+}
+
+bool AppController::ensureDatasetIntrinsics(const QString& path) {
+  if (!path.trimmed().isEmpty()) {
+    const QString normalized = QFileInfo(path).absoluteFilePath();
+    if (normalized.toStdString() != session_.intrinsics_path || session_.camera.intrinsics.size() != 4) {
+      if (!loadIntrinsicsFile(normalized)) return false;
+    }
+  }
+  if (session_.camera.intrinsics.size() != 4) {
+    setStatus(QStringLiteral("Camera intrinsics are required to add a dataset"));
+    return false;
+  }
   return true;
 }
 
@@ -3869,7 +4429,7 @@ void AppController::setViewer(QObject *viewer) {
   refreshViewerAnnotationState();
   applySessionToViewer();
   if (!viewer_positions_.isEmpty()) {
-    reprojectViewerCameraRgb();
+    reprojectViewerCameraRgb(true);
   } else if (!fused_cloud_.points.empty()) {
     uploadFusedCloudToViewer();
   } else if (preview_upload_pending_ ||
@@ -3977,7 +4537,7 @@ void AppController::uploadLidarScanToViewer(const clc::PointXYZITCloud &cloud,
   viewer_scalars_ = scalars;
   viewer_rgb_ = rgb;
   syncColorModelFromSession();
-  reprojectViewerCameraRgb();
+  reprojectViewerCameraRgb(true);
   const int shown = static_cast<int>(viewer_positions_.size() / 3);
   setPointCount(shown);
   setStatus(QStringLiteral("3D preview: %1 points (intensity)").arg(shown));
@@ -4079,7 +4639,7 @@ void AppController::uploadDenseCloudToViewer(
   viewer_scalars_ = scalars;
   viewer_rgb_ = rgb;
   syncColorModelFromSession();
-  reprojectViewerCameraRgb();
+  reprojectViewerCameraRgb(true);
   setPointCount(static_cast<int>(cloud.points.size()));
 }
 
@@ -4112,7 +4672,9 @@ void AppController::syncCorrespondenceMarkers() {
 
   item->setMarkerSphereRadius(marker_radius);
   QVector<double> positions;
-  for (const auto &ds : session_.calibration_datasets) {
+  if (active_calibration_dataset_index_ >= 0 &&
+      active_calibration_dataset_index_ < static_cast<int>(session_.calibration_datasets.size())) {
+    const auto& ds = session_.calibration_datasets[static_cast<std::size_t>(active_calibration_dataset_index_)];
     for (const auto &c : ds.correspondences) {
       positions << c.x << c.y << c.z;
     }
@@ -4365,7 +4927,7 @@ void AppController::runFusion() {
   if (worker_running_) {
     return;
   }
-  if (clc::dataset_is_single_scan(activeDatasetEntry())) {
+  if (clc::dataset_is_single_scan(activeDatasetEntry()) && activeDatasetEntry().recording_id.empty()) {
     setStatus(QStringLiteral("Fusion is not used for single-scan datasets"));
     return;
   }
@@ -4405,13 +4967,36 @@ void AppController::runFusion() {
   const int fusion_dataset_index =
       fusion_is_inspection ? active_inspection_dataset_index_ : active_calibration_dataset_index_;
   const std::string fusion_dataset_id = activeDatasetEntry().id;
+  const std::string fusion_recording_id = fusion_is_inspection ? std::string{} : activeDatasetEntry().recording_id;
+  if (!fusion_recording_id.empty()) {
+    auto recording = std::find_if(session_.recordings.begin(), session_.recordings.end(),
+        [&](const clc::RecordingEntry& value) { return value.id == fusion_recording_id; });
+    if (recording == session_.recordings.end()) {
+      setWorkerRunning(false);
+      setStatus(QStringLiteral("Recording is missing"));
+      return;
+    }
+    recording->fusion_complete = false;
+    recording->scan_poses.clear();
+    recording->fused_cloud_path.clear();
+    recording_cloud_cache_.erase(fusion_recording_id);
+    for (auto& dataset : session_.calibration_datasets) {
+      if (dataset.recording_id == fusion_recording_id) {
+        dataset.fusion_complete = false;
+        dataset.fused_cloud_path.clear();
+      }
+    }
+    clearFusedCloudCache();
+    emit calibrationDatasetsChanged();
+  }
   const auto fusion_params = activeDatasetEntry().fusion_params;
   const std::vector<std::uint8_t> mask_pixels = global_mask_pixels_;
   worker_ = std::make_unique<std::thread>([this, catalog, ref_w, ref_h,
                                            fusion_params, mask_pixels,
                                            fusion_dataset_index,
-                                           fusion_dataset_id,
+                                           fusion_dataset_id, fusion_recording_id,
                                            fusion_is_inspection]() {
+    try {
     auto params = fusion_params;
     params.scan_time = fusion_params.scan_time;
     const int total_scans = static_cast<int>(catalog.size());
@@ -4482,7 +5067,7 @@ void AppController::runFusion() {
 
     QMetaObject::invokeMethod(
         this,
-        [this, result, fusion_dataset_index, fusion_dataset_id,
+        [this, result, fusion_dataset_index, fusion_dataset_id, fusion_recording_id,
          fusion_is_inspection]() {
           setWorkerRunning(false);
           if (result.error == glim_cloud_fusion::FusionError::Cancelled) {
@@ -4515,6 +5100,55 @@ void AppController::runFusion() {
             }
             target_ds = &session_.calibration_datasets[static_cast<std::size_t>(
                 fusion_dataset_index)];
+          }
+          if (!fusion_recording_id.empty()) {
+            auto recording = std::find_if(session_.recordings.begin(), session_.recordings.end(),
+                [&](const clc::RecordingEntry& value) { return value.id == fusion_recording_id; });
+            if (recording == session_.recordings.end() || result.cloud.points.empty() ||
+                result.scan_poses.size() != recording->pcd_paths.size()) {
+              setStatus(QStringLiteral("Fusion returned incomplete recording poses"));
+              emit fusionFinished(false, status_message_);
+              return;
+            }
+            std::vector<clc::Mat4d> poses;
+            poses.reserve(result.scan_poses.size());
+            for (const auto& pose : result.scan_poses) {
+              if (!pose.matrix().allFinite()) {
+                setStatus(QStringLiteral("Fusion returned an invalid scan pose"));
+                emit fusionFinished(false, status_message_);
+                return;
+              }
+              poses.push_back(clc::mat4dFromColumnMajor(pose.matrix().data()));
+            }
+            auto cloud = std::make_shared<glim_cloud_fusion::DensePointCloud>(result.cloud);
+            clc::equalize_dense_cloud_intensities(*cloud);
+            std::string path;
+            if (!session_directory_.isEmpty()) {
+              const auto artifact_id = fusion_recording_id + "-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+              path = QFileInfo(defaultFusedCloudPathInSession(session_directory_, artifact_id, false))
+                         .absoluteFilePath().toStdString();
+              std::string error;
+              if (!clc::save_dense_pcd(path, *cloud, error)) {
+                setStatus(QString::fromStdString(error));
+                emit fusionFinished(false, status_message_);
+                return;
+              }
+            }
+            recording->scan_poses = std::move(poses);
+            recording->fused_cloud_path = path;
+            recording->fusion_complete = true;
+            recording_cloud_cache_[fusion_recording_id] = std::move(cloud);
+            for (auto& dataset : session_.calibration_datasets) {
+              if (dataset.recording_id == fusion_recording_id) {
+                dataset.fusion_complete = true;
+                dataset.fused_cloud_path = path;
+              }
+            }
+            emit calibrationDatasetsChanged();
+            loadActiveDatasetCloudToViewer();
+            setStatus(QStringLiteral("Fusion complete"));
+            emit fusionFinished(true, QStringLiteral("Fusion complete"));
+            return;
           }
           fused_cloud_ = result.cloud;
           if (!result.scan_poses.empty()) {
@@ -4556,6 +5190,20 @@ void AppController::runFusion() {
           emit fusionFinished(true, QStringLiteral("Fusion complete"));
         },
         Qt::QueuedConnection);
+    } catch (const std::exception& exception) {
+      const QString message = QString::fromUtf8(exception.what());
+      QMetaObject::invokeMethod(this, [this, message]() {
+        setWorkerRunning(false);
+        setStatus(QStringLiteral("Fusion failed: %1").arg(message));
+        emit fusionFinished(false, status_message_);
+      }, Qt::QueuedConnection);
+    } catch (...) {
+      QMetaObject::invokeMethod(this, [this]() {
+        setWorkerRunning(false);
+        setStatus(QStringLiteral("Fusion failed unexpectedly"));
+        emit fusionFinished(false, status_message_);
+      }, Qt::QueuedConnection);
+    }
   });
 }
 

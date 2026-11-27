@@ -20,13 +20,14 @@ Item {
         model: controller.correspondenceTable
         delegate: Item {
             required property var modelData
+            visible: modelData.editable && (!modelData.pendingPick || modelData.pendingKind === "image")
             readonly property real sx: viewport.imageDisplayWidth > 0 && viewport.nativeSourceSize.width > 0
                 ? viewport.imageDisplayWidth / viewport.nativeSourceSize.width : 1
             readonly property real sy: viewport.imageDisplayHeight > 0 && viewport.nativeSourceSize.height > 0
                 ? viewport.imageDisplayHeight / viewport.nativeSourceSize.height : 1
             readonly property real markerSize: modelData.selected ? 20 : (modelData.editable ? 16 : 14)
-            x: viewport.imageX + modelData.u * sx - markerSize * 0.5
-            y: viewport.imageY + modelData.v * sy - markerSize * 0.5
+            x: viewport.imageX + (modelData.u === undefined ? 0 : modelData.u) * sx - markerSize * 0.5
+            y: viewport.imageY + (modelData.v === undefined ? 0 : modelData.v) * sy - markerSize * 0.5
             width: markerSize
             height: markerSize
             z: modelData.selected ? 3 : 2

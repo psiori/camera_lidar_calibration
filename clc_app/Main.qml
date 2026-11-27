@@ -1,6 +1,7 @@
 // Main window: session paths, calibration workflow tabs, fusion/alignment actions, and 3D viewer layout.
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 import QtQuick.Layouts
 
 ApplicationWindow {
@@ -22,7 +23,11 @@ ApplicationWindow {
 
     AddDatasetDialog {
         id: addDatasetDialog
-        parent: root
+        parent: root.contentItem
+    }
+    RecordingDialog {
+        id: recordingDialog
+        parent: root.contentItem
     }
 
     readonly property int tooltipDelayMs: 1000
@@ -142,8 +147,17 @@ ApplicationWindow {
             }
         }
 
-        RowLayout {
+        Flickable {
             Layout.fillWidth: true
+            Layout.preferredHeight: calibrationDatasetRow.implicitHeight
+            contentWidth: calibrationDatasetRow.implicitWidth
+            contentHeight: height
+            clip: true
+            flickableDirection: Flickable.HorizontalFlick
+            ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+          RowLayout {
+            id: calibrationDatasetRow
+            height: parent.height
             spacing: 6
             Label { text: "Calibration datasets:" }
             Repeater {
@@ -169,8 +183,17 @@ ApplicationWindow {
                         }
                         ToolTip.delay: root.tooltipDelayMs
                     }
-                    Button {
-                        text: modelData
+                    Basic.Button {
+                        readonly property bool linked: {
+                            controller.calibrationDatasetIds
+                            return controller.calibrationDatasetLinked(index)
+                        }
+                        readonly property bool related: {
+                            controller.calibrationDatasetIds
+                            return !controller.inspectionMode && controller.activeCalibrationDatasetIndex !== index &&
+                                controller.calibrationDatasetsLinked(index, controller.activeCalibrationDatasetIndex)
+                        }
+                        text: (linked ? "🔗 " : "") + modelData
                         checkable: true
                         checked: !controller.inspectionMode && controller.activeCalibrationDatasetIndex === index
                         enabled: controller.canChangeActiveCalibrationDataset
@@ -181,6 +204,17 @@ ApplicationWindow {
                             return controller.calibrationDatasetTooltip(index)
                         }
                         ToolTip.delay: root.tooltipDelayMs
+                        background: Rectangle {
+                            radius: 4
+                            color: parent.checked ? "#3d5a80" : parent.related ? "#c9d9ed" : "#e3e3e7"
+                            border.color: parent.checked || parent.related ? "#6888af" : "#a8a8b0"
+                        }
+                        contentItem: Text {
+                            text: parent.text
+                            color: parent.checked ? "white" : "#303038"
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
                         onClicked: { if (controller.inspectionMode) controller.setMainWorkTab(0); controller.setActiveCalibrationDatasetIndex(index) }
                     }
                 }
@@ -188,13 +222,29 @@ ApplicationWindow {
             Button {
                 text: "Add…"
                 visible: controller.mainWorkTab === 0 || controller.inspectionMode
+                enabled: controller.canChangeActiveCalibrationDataset
                 onClicked: { addDatasetDialog.inspection = false; addDatasetDialog.open() }
+            }
+            Button {
+                text: "Add recording…"
+                visible: controller.mainWorkTab === 0 && !controller.inspectionMode
+                enabled: controller.canChangeActiveCalibrationDataset
+                onClicked: recordingDialog.openNew()
+            }
+            Button {
+                text: "Edit recording…"
+                visible: controller.mainWorkTab === 0 && !controller.inspectionMode &&
+                         controller.calibrationDatasetLinked(controller.activeCalibrationDatasetIndex)
+                enabled: controller.canChangeActiveCalibrationDataset
+                onClicked: recordingDialog.openExisting()
             }
             Button {
                 text: "Remove"
                 visible: controller.mainWorkTab === 0 && !controller.inspectionMode
+                enabled: controller.canChangeActiveCalibrationDataset
                 onClicked: controller.removeActiveCalibrationDataset()
             }
+          }
         }
 
         RowLayout {
@@ -287,7 +337,8 @@ ApplicationWindow {
                         Label {
                             Layout.fillWidth: true
                             wrapMode: Text.WordWrap
-                            visible: controller.activeDatasetIsSingleScan
+                            visible: controller.activeDatasetIsSingleScan &&
+                                (controller.inspectionMode || !controller.calibrationDatasetLinked(controller.activeCalibrationDatasetIndex))
                             text: "Single scan loaded: mask editing, fusion, and scan-time options are not used."
                             font.italic: true
                         }
@@ -300,6 +351,7 @@ ApplicationWindow {
                         GroupBox {
                             title: "Fusion"
                             Layout.fillWidth: true
+                            enabled: !controller.busyWorking
                             ColumnLayout {
                                 TipRow {
                                     tip: "CT integrator: sequential deskew and accumulate (default). CT-GICP SLAM: fixed-lag odometry merge."
@@ -448,13 +500,16 @@ ApplicationWindow {
                                     }
                                 }
                                 Button {
-                                    text: "Run fusion"
-                                    enabled: !controller.activeDatasetIsSingleScan
+                                    readonly property bool linkedRecording: !controller.inspectionMode &&
+                                        controller.calibrationDatasetLinked(controller.activeCalibrationDatasetIndex)
+                                    text: linkedRecording ? "Fuse recording" : "Run fusion"
+                                    enabled: (!controller.activeDatasetIsSingleScan || linkedRecording)
                                         && !controller.fusionBlocked && !controller.busyWorking
                                     onClicked: controller.runFusion()
                                     ToolTip.visible: hovered
-                                    ToolTip.text: controller.activeDatasetIsSingleScan
+                                    ToolTip.text: controller.activeDatasetIsSingleScan && !linkedRecording
                                         ? "Not used for a single scan (the loaded cloud is used as-is)."
+                                        : linkedRecording ? "Fuse scans for all datasets linked to this recording."
                                         : "Merge scans for the active dataset using the scan-shape mask and dataset scan-time settings."
                                     ToolTip.delay: root.tooltipDelayMs
                                 }
@@ -463,7 +518,8 @@ ApplicationWindow {
                         GroupBox {
                             title: "Scan time"
                             Layout.fillWidth: true
-                            enabled: !controller.activeDatasetIsSingleScan
+                            enabled: !controller.busyWorking && (!controller.activeDatasetIsSingleScan ||
+                                (!controller.inspectionMode && controller.calibrationDatasetLinked(controller.activeCalibrationDatasetIndex)))
                             opacity: enabled ? 1 : 0.45
                             ColumnLayout {
                                 TipRow {
@@ -503,11 +559,12 @@ ApplicationWindow {
                         GroupBox {
                             title: "Scan mask — shared by matching scan shape"
                             Layout.fillWidth: true
+                            enabled: !controller.busyWorking
                             ColumnLayout {
                               RowLayout {
                                 Button {
                                     text: "Edit mask…"
-                                    enabled: !controller.activeDatasetIsSingleScan
+                                    enabled: !controller.activeDatasetIsSingleScan && !controller.busyWorking
                                     onClicked: maskEditor.show()
                                     ToolTip.visible: hovered
                                     ToolTip.text: controller.activeDatasetIsSingleScan
@@ -531,7 +588,7 @@ ApplicationWindow {
                             }
                         }
                         GroupBox {
-                            title: "Image optimization mask — shared by all datasets"
+                            title: "Image optimization mask — active dataset"
                             Layout.fillWidth: true
                             ColumnLayout {
                                 Layout.fillWidth: true
@@ -543,7 +600,7 @@ ApplicationWindow {
                                         enabled: controller.imagePath.length > 0
                                         onClicked: imageMaskEditor.show()
                                         ToolTip.visible: hovered
-                                        ToolTip.text: "Exclude camera image regions from NID optimization for all datasets."
+                                        ToolTip.text: "Exclude camera image regions from NID optimization for this dataset."
                                         ToolTip.delay: root.tooltipDelayMs
                                     }
                                     Button { text: "Load"; onClicked: controller.loadImageMask() }
@@ -601,8 +658,16 @@ ApplicationWindow {
                             enabled: controller.canComputeInitialAlignment && !controller.busyWorking
                             onClicked: controller.estimateInitialGuessFromCorrespondences()
                             ToolTip.visible: hovered
-                            ToolTip.text: "Estimate shared T_camera_lidar from all correspondence pairs (≥3 total across datasets)."
+                            ToolTip.text: controller.initialAlignmentBlockReason.length > 0
+                                ? controller.initialAlignmentBlockReason
+                                : "Estimate shared T_camera_lidar from all correspondence pairs (≥3 total across datasets)."
                             ToolTip.delay: root.tooltipDelayMs
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            visible: controller.initialAlignmentBlockReason.length > 0
+                            text: controller.initialAlignmentBlockReason
                         }
                         Button {
                             text: "Clear active dataset pairs"
@@ -788,7 +853,7 @@ ApplicationWindow {
                             enabled: !controller.busyWorking
                             onClicked: controller.runAlignment()
                             ToolTip.visible: hovered
-                            ToolTip.text: "Optimize camera–lidar extrinsic (NID) using ready calibration datasets, the shared image mask, and settings above."
+                            ToolTip.text: "Optimize camera–lidar extrinsic (NID) using ready calibration datasets, each dataset’s image mask, and settings above."
                             ToolTip.delay: root.tooltipDelayMs
                         }
                     }
@@ -810,12 +875,14 @@ ApplicationWindow {
             TextField {
                 id: sessionDir
                 Layout.fillWidth: true
+                enabled: !controller.busyWorking
                 placeholderText: "Session directory"
                 text: controller.sessionDirectory
                 onEditingFinished: controller.sessionDirectory = text
             }
             RowLayout {
                 spacing: 6
+                enabled: !controller.busyWorking
                 Button {
                     text: "…"
                     onClicked: {

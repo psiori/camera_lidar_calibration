@@ -1,4 +1,4 @@
-// Shared camera image mask for NID optimization (polygon keep/remove).
+// Camera image mask for the active dataset (polygon keep/remove).
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts

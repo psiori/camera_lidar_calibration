@@ -49,6 +49,22 @@ struct DatasetEntry {
   bool fusion_complete = false;
   bool geometry_error = false;
   ImageMaskMeta image_mask;
+  std::string recording_id;
+  bool interpolate_pose = false;
+  std::size_t scan_before = 0;
+  std::size_t scan_after = 0;
+};
+
+/// Inputs and fusion result shared by datasets created from one recording.
+struct RecordingEntry {
+  std::string id;
+  std::string image_directory;
+  std::string cloud_directory;
+  std::vector<std::string> pcd_paths;
+  glim_cloud_fusion::FusionParams fusion_params{};
+  std::string fused_cloud_path;
+  std::vector<Mat4d> scan_poses;
+  bool fusion_complete = false;
 };
 
 /// Global range-image mask shared across datasets (polygon ops in session JSON; optional PNG export path).
@@ -78,6 +94,7 @@ struct SessionData {
   std::vector<GlobalMaskMeta> scan_masks;  ///< Masks indexed by scan dimensions.
   ImageMaskMeta image_mask;
   std::vector<DatasetEntry> calibration_datasets;
+  std::vector<RecordingEntry> recordings;
   std::vector<DatasetEntry> inspection_datasets;
 
   /// Ensure at least one calibration dataset row exists.

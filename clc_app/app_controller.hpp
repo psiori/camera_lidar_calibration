@@ -184,12 +184,13 @@ class AppController : public QObject {
   /// Table rows for QML ListView: u, v, x, y, z per pair.
   Q_PROPERTY(QVariantList correspondenceTable READ correspondenceTable NOTIFY correspondencesChanged)
   Q_PROPERTY(bool canComputeInitialAlignment READ canComputeInitialAlignment NOTIFY correspondencesChanged)
+  Q_PROPERTY(QString initialAlignmentBlockReason READ initialAlignmentBlockReason NOTIFY correspondencesChanged)
   Q_PROPERTY(bool manualInitialGuessSupportsMultiDataset READ manualInitialGuessSupportsMultiDataset CONSTANT)
   /// 0 = manual correspondences, 1 = feature match stub.
   Q_PROPERTY(int initialAlignmentMethod READ initialAlignmentMethod WRITE setInitialAlignmentMethod
                  NOTIFY initialAlignmentMethodChanged)
   /// False while a worker thread holds the pipeline (disables picking).
-  Q_PROPERTY(bool pickingAllowed READ pickingAllowed NOTIFY busyWorkingChanged)
+  Q_PROPERTY(bool pickingAllowed READ pickingAllowed NOTIFY calibrationDatasetsChanged)
   /// Scaled camera image for the correspondence / preview pane.
   Q_PROPERTY(QImage cameraPreviewImage READ cameraPreviewImage NOTIFY cameraPreviewChanged)
 
@@ -279,6 +280,7 @@ public:
   QString addDatasetDefaultLidarPath() const;
   QString addDatasetDefaultIntrinsicsPath() const;
   int correspondenceCount() const;
+  QString initialAlignmentBlockReason() const;
   bool pendingCorrespondence3d() const { return pending_correspondence_3d_.has_value(); }
   bool pendingCorrespondence2d() const { return pending_correspondence_2d_.has_value(); }
   int selectedCorrespondenceRow() const { return selected_correspondence_row_; }
@@ -286,7 +288,13 @@ public:
   bool canComputeInitialAlignment() const;
   bool manualInitialGuessSupportsMultiDataset() const;
   int initialAlignmentMethod() const { return initial_alignment_method_; }
-  bool pickingAllowed() const { return !worker_running_; }
+  bool pickingAllowed() const {
+    if (worker_running_) return false;
+    if (session_.camera.intrinsics.size() != 4) return false;
+    if (main_work_tab_ == 3 || session_.calibration_datasets.empty()) return true;
+    const auto& dataset = activeDatasetEntry();
+    return dataset.recording_id.empty() || calibrationDatasetHasUsableCloud(active_calibration_dataset_index_);
+  }
   QImage cameraPreviewImage() const { return camera_preview_; }
 
   // --- Property setters invoked from QML bindings ---
@@ -371,6 +379,17 @@ public:
   Q_INVOKABLE void removeActiveInspectionDataset();
   Q_INVOKABLE bool addCalibrationDatasetFromPaths(const QString& image_path, const QString& lidar_path,
                                                 const QString& intrinsics_path);
+  Q_INVOKABLE QString pickRecordingDirectory(const QString& title, const QString& initial_dir);
+  Q_INVOKABLE QStringList recordingImages(const QString& directory) const;
+  Q_INVOKABLE QVariantMap matchRecordingImage(const QString& image, const QString& scans,
+                                             const QString& recording_id, bool interpolate) const;
+  Q_INVOKABLE bool previewRecordingScan(QObject* viewer, const QString& path);
+  Q_INVOKABLE QVariantMap activeRecording() const;
+  Q_INVOKABLE bool applyRecording(const QString& recording_id, const QString& images,
+                                  const QString& scans, const QString& intrinsics,
+                                  const QVariantList& selections);
+  Q_INVOKABLE bool calibrationDatasetLinked(int index) const;
+  Q_INVOKABLE bool calibrationDatasetsLinked(int first, int second) const;
   Q_INVOKABLE QString pickAddDatasetImage(const QString& initial_dir);
   Q_INVOKABLE QString pickAddDatasetLidarFile(const QString& initial_dir);
   Q_INVOKABLE QString pickAddDatasetLidarFolder(const QString& initial_dir);
@@ -446,6 +465,7 @@ private:
   // --- Internal helpers (session sync, viewer uploads, worker thread) ---
   void setStatus(const QString& message);  /// Update status bar text and notify QML.
   void setPointCount(int count);           /// Update displayed point count in the viewer pane.
+  bool ensureDatasetIntrinsics(const QString& path);
   void rememberActiveScanMask();
   void activateScanMaskForActiveDataset();
   bool validateImageDimensions(const QString& image_path, bool ignore_active = false);
@@ -472,14 +492,15 @@ private:
   int maskRasterWidth() const;           /// Mask width (session reference or range image).
   int maskRasterHeight() const;
   void ensureImageMaskStorage();
+  void copyImageMaskToUninitializedDatasets();
   void rebuildImageMaskFromOps(int dataset_index);
   /// Width and height of the dataset's calibration image on disk.
   bool imageDimensionsForDataset(int dataset_index, int& width, int& height) const;
-  /// Restore the shared image mask from session metadata and disk.
+  /// Restore a dataset image mask from session metadata and disk.
   void reloadImageMaskForDataset(int dataset_index);
   /// Raster size for a dataset's image mask (matches the calibration image).
   bool imageMaskRasterSizeForDataset(int dataset_index, int& width, int& height) const;
-  /// Write the shared image mask into the session directory before saving the session.
+  /// Write dataset image masks into the session directory before saving the session.
   void persistCalibrationImageMasksToSessionDir(const QString& dir);
   /// Write fused dense PCDs into the session directory and update dataset fused_cloud_path.
   void persistFusedCloudsToSessionDir(const QString& dir);
@@ -511,6 +532,7 @@ private:
   void clearFusedCloudCache();
   /// Drop all per-dataset calibration fused clouds kept only in RAM.
   void clearCalibrationFusedCloudMemoryCache();
+  void reindexCalibrationCloudCache(const std::vector<clc::DatasetEntry>& previous);
   /// Copy the active calibration fused cloud into the per-dataset RAM cache before evicting it.
   void stashActiveCalibrationFusedCloudInMemoryCache();
   /// Load a calibration dataset fused cloud from RAM cache into fused_cloud_.
@@ -518,6 +540,8 @@ private:
   /// True when fused_cloud_ matches the dataset context of the current main tab.
   bool fusedCloudBelongsToActiveContext() const;
   void syncActiveDatasetFusionToSession();
+  void updateRecordingSettings();
+  void invalidateRecordingsForScanMask(int width, int height);
   void emitSessionUiState();             /// Emit all path/catalog related signals.
   void syncColorModelFromSession();      /// Reload PointColorModel from intrinsics + image.
   bool ensureProjectionImageForActiveDataset();
@@ -527,13 +551,16 @@ private:
   void clearViewerPointCloud();
   void resetSessionStructuredScanState();
   void refreshActiveDatasetVisuals();    /// Range image, viewer cloud, correspondences, preview.
-  void reprojectViewerCameraRgb();       /// Re-run color_model_ projection for viewer_rgb_.
+  void reprojectViewerCameraRgb(bool geometry_changed = false); /// Re-run camera projection for viewer_rgb_.
   /// Copy viewer buffers into a dense cloud + RGB suitable for PCD export.
   bool buildViewerExportCloud(glim_cloud_fusion::DensePointCloud& cloud_out,
                               std::vector<float>& rgb_out) const;
   void syncCorrespondenceMarkers();      /// Orange spheres at 3D correspondence points.
   void finalizePendingCorrespondenceIfReady();  /// Add pair when both 2D and 3D are picked.
   bool buildAlignmentInput(clc::AlignmentInput& input, std::string& error);
+  const clc::RecordingEntry* recordingForDataset(const clc::DatasetEntry& dataset) const;
+  bool recordingDatasetPose(const clc::DatasetEntry& dataset, clc::Mat4d& world_from_lidar,
+                            std::string& error) const;
   void joinWorker();
   void setWorkerRunning(bool running);
 
@@ -547,6 +574,7 @@ private:
   /// Fused clouds per calibration dataset index (survives active-dataset switches).
   std::unordered_map<int, glim_cloud_fusion::DensePointCloud>
       calibration_fused_cloud_memory_cache_;
+  std::unordered_map<std::string, std::shared_ptr<glim_cloud_fusion::DensePointCloud>> recording_cloud_cache_;
   std::unordered_map<int, glim_cloud_fusion::DensePointCloud> inspection_fused_cloud_memory_cache_;
   QVector<float> viewer_positions_;                       /// Last cloud uploaded to psiviz (xyz).
   QVector<float> viewer_scalars_;                         /// Per-point scalar channel for colormap.
@@ -586,8 +614,8 @@ private:
   bool image_mask_editor_open_ = false;
   bool image_mask_polygon_pending_ = false;
   clc::Polygon2f pending_image_mask_polygon_;
-  std::vector<std::vector<clc::MaskPolygonOp>> image_mask_ops_by_dataset_;
-  std::vector<std::vector<std::uint8_t>> image_mask_pixels_by_dataset_;
+  std::unordered_map<std::string, std::vector<clc::MaskPolygonOp>> image_mask_ops_by_dataset_;
+  std::unordered_map<std::string, std::vector<std::uint8_t>> image_mask_pixels_by_dataset_;
   int initial_alignment_method_ = 0;
   int selected_correspondence_row_ = -1;
   std::optional<clc::Vec3d> pending_correspondence_3d_;   /// Lidar pick waiting for image click.

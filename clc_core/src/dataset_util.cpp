@@ -8,7 +8,103 @@
 #include <cmath>
 #include <filesystem>
 
+#include "eigen_adapters.hpp"
+
 namespace clc {
+
+bool associate_image_with_scans(const std::string& image_path,
+                                const std::vector<std::string>& scan_paths,
+                                PoseAssociationMode mode,
+                                ScanAssociation& association,
+                                std::string& error) {
+  error.clear();
+  double image_stamp = 0.0;
+  if (!parse_image_filename_stamp(std::filesystem::path(image_path).filename().string(), image_stamp)) {
+    error = "cannot parse image timestamp: " + image_path;
+    return false;
+  }
+  std::vector<double> stamps;
+  stamps.reserve(scan_paths.size());
+  for (const auto& path : scan_paths) {
+    double stamp = 0.0;
+    if (!parse_pcd_filename_stamp(std::filesystem::path(path).filename().string(), stamp)) {
+      error = "cannot parse scan timestamp: " + path;
+      return false;
+    }
+    if (!stamps.empty() && stamp < stamps.back()) {
+      error = "scan timestamps are not ordered";
+      return false;
+    }
+    stamps.push_back(stamp);
+  }
+  if (stamps.empty()) {
+    error = "no scans available";
+    return false;
+  }
+  const auto next = std::lower_bound(stamps.begin(), stamps.end(), image_stamp);
+  std::size_t before = 0;
+  std::size_t after = 0;
+  if (next != stamps.end() && *next == image_stamp) {
+    before = after = static_cast<std::size_t>(next - stamps.begin());
+  } else if (mode == PoseAssociationMode::Interpolate) {
+    if (next == stamps.begin() || next == stamps.end()) {
+      error = "image requires scans before and after its timestamp";
+      return false;
+    }
+    after = static_cast<std::size_t>(next - stamps.begin());
+    before = after - 1;
+  } else if (next == stamps.begin()) {
+    before = after = 0;
+  } else if (next == stamps.end()) {
+    before = after = stamps.size() - 1;
+  } else {
+    const auto upper = static_cast<std::size_t>(next - stamps.begin());
+    before = after = image_stamp - stamps[upper - 1] <= stamps[upper] - image_stamp ? upper - 1 : upper;
+  }
+  if (std::abs(image_stamp - stamps[before]) > 1.0 || std::abs(stamps[after] - image_stamp) > 1.0) {
+    error = "required scan is more than one second from the image";
+    return false;
+  }
+  association = {before, after, image_stamp, stamps[before], stamps[after]};
+  return true;
+}
+
+bool associated_scan_pose(const ScanAssociation& association,
+                          const std::vector<Mat4d>& scan_poses,
+                          Mat4d& world_from_lidar,
+                          std::string& error) {
+  error.clear();
+  if (association.before >= scan_poses.size() || association.after >= scan_poses.size() ||
+      association.before > association.after) {
+    error = "scan pose is missing";
+    return false;
+  }
+  const auto valid_pose = [](const Mat4d& pose) {
+    return std::all_of(pose.m, pose.m + 16, [](double value) { return std::isfinite(value); });
+  };
+  if (!valid_pose(scan_poses[association.before]) || !valid_pose(scan_poses[association.after])) {
+    error = "scan pose contains invalid values";
+    return false;
+  }
+  if (association.before == association.after) {
+    world_from_lidar = scan_poses[association.before];
+    return true;
+  }
+  if (association.after_stamp <= association.before_stamp ||
+      association.image_stamp < association.before_stamp || association.image_stamp > association.after_stamp) {
+    error = "invalid timestamps for scan pose interpolation";
+    return false;
+  }
+  const double fraction = (association.image_stamp - association.before_stamp) /
+                          (association.after_stamp - association.before_stamp);
+  const Eigen::Isometry3d before = detail::toIsometry(scan_poses[association.before]);
+  const Eigen::Isometry3d after = detail::toIsometry(scan_poses[association.after]);
+  Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+  pose.translation() = (1.0 - fraction) * before.translation() + fraction * after.translation();
+  pose.linear() = Eigen::Quaterniond(before.linear()).slerp(fraction, Eigen::Quaterniond(after.linear())).toRotationMatrix();
+  world_from_lidar = detail::fromIsometry(pose);
+  return true;
+}
 
 std::string dataset_id_from_first_scan(const std::vector<std::string>& sorted_pcd_paths) {
   if (sorted_pcd_paths.empty()) {

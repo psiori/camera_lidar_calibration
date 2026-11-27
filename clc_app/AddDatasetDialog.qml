@@ -13,30 +13,46 @@ Dialog {
     property string imagePath: ""
     property string lidarPath: ""
     property string intrinsicsPath: ""
+    property string dialogError: ""
     function resetFields() {
         imagePath = controller.addDatasetDefaultImagePath
         lidarPath = controller.addDatasetDefaultLidarPath
-        intrinsicsPath = controller.addDatasetDefaultIntrinsicsPath
+        intrinsicsPath = controller.intrinsicsPath.length > 0
+            ? controller.intrinsicsPath : controller.addDatasetDefaultIntrinsicsPath
+        dialogError = ""
     }
 
     onAboutToShow: resetFields()
 
-    footer: DialogButtonBox {
-        standardButtons: DialogButtonBox.Ok | DialogButtonBox.Cancel
-        onAccepted: {
-            inputFields.commitEdits()
-            if (addDialog.inspection
-                    ? controller.addInspectionDatasetFromPaths(addDialog.imagePath, addDialog.lidarPath, addDialog.intrinsicsPath)
-                    : controller.addCalibrationDatasetFromPaths(addDialog.imagePath, addDialog.lidarPath, addDialog.intrinsicsPath)) {
-                addDialog.close()
+    footer: RowLayout {
+        Item { Layout.fillWidth: true }
+        Button { text: qsTr("Cancel"); onClicked: addDialog.close() }
+        Button {
+            text: qsTr("Add")
+            onClicked: {
+                inputFields.commitEdits()
+                if (addDialog.inspection
+                        ? controller.addInspectionDatasetFromPaths(addDialog.imagePath, addDialog.lidarPath, addDialog.intrinsicsPath)
+                        : controller.addCalibrationDatasetFromPaths(addDialog.imagePath, addDialog.lidarPath, addDialog.intrinsicsPath)) {
+                    addDialog.close()
+                } else {
+                    addDialog.dialogError = controller.statusMessage
+                }
             }
         }
-        onRejected: addDialog.close()
     }
 
     ColumnLayout {
         anchors.fill: parent
         spacing: 10
+
+        Label {
+            Layout.fillWidth: true
+            visible: addDialog.dialogError.length > 0
+            color: "#b3261e"
+            wrapMode: Text.WordWrap
+            text: addDialog.dialogError
+        }
 
         Label {
             Layout.fillWidth: true

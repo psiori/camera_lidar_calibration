@@ -386,6 +386,12 @@ nlohmann::json dataset_to_json(const DatasetEntry& d) {
   j["pcd_paths"] = d.pcd_paths;
   j["fusion_complete"] = d.fusion_complete;
   j["geometry_error"] = d.geometry_error;
+  if (!d.recording_id.empty()) {
+    j["recording_id"] = d.recording_id;
+    j["interpolate_pose"] = d.interpolate_pose;
+    j["scan_before"] = d.scan_before;
+    j["scan_after"] = d.scan_after;
+  }
   j["fusion_params"] = fusion_params_to_json(d.fusion_params);
   j["correspondences"] = nlohmann::json::array();
   for (const auto& c : d.correspondences) {
@@ -431,6 +437,10 @@ bool dataset_from_json(const nlohmann::json& j, DatasetEntry& d, std::string& er
   d.pcd_paths = j.value("pcd_paths", std::vector<std::string>{});
   d.fusion_complete = j.value("fusion_complete", false);
   d.geometry_error = j.value("geometry_error", false);
+  d.recording_id = j.value("recording_id", "");
+  d.interpolate_pose = j.value("interpolate_pose", false);
+  d.scan_before = j.value("scan_before", std::size_t{0});
+  d.scan_after = j.value("scan_after", std::size_t{0});
 
   if (!j.contains("fusion_params") || !fusion_params_from_json(j["fusion_params"], d.fusion_params)) {
     error = "invalid or missing fusion_params";
@@ -640,6 +650,24 @@ bool save_session(const std::string& path, const SessionData& session_in) {
   for (const auto& d : session.calibration_datasets) {
     j["calibration_datasets"].push_back(dataset_to_json(d));
   }
+  j["recordings"] = nlohmann::json::array();
+  for (auto recording : session.recordings) {
+    const bool duration_unset = !scan_time_duration_valid(recording.fusion_params.scan_time);
+    if (duration_unset) recording.fusion_params.scan_time.scan_duration = session.scan_time.scan_duration;
+    nlohmann::json entry = {
+      {"id", recording.id}, {"image_directory", recording.image_directory},
+      {"cloud_directory", recording.cloud_directory}, {"pcd_paths", recording.pcd_paths},
+      {"fusion_params", fusion_params_to_json(recording.fusion_params)},
+      {"fused_cloud_path", recording.fused_cloud_path}, {"fusion_complete", recording.fusion_complete},
+      {"scan_poses", nlohmann::json::array()}};
+    if (duration_unset) entry["scan_duration_unset"] = true;
+    for (const auto& pose : recording.scan_poses) {
+      nlohmann::json serialized;
+      save_pose(serialized, "pose", pose);
+      entry["scan_poses"].push_back(serialized["pose"]);
+    }
+    j["recordings"].push_back(std::move(entry));
+  }
   j["inspection_datasets"] = nlohmann::json::array();
   for (auto d : session.inspection_datasets) {
     const bool duration_unset = !scan_time_duration_valid(d.fusion_params.scan_time);
@@ -765,6 +793,55 @@ bool load_session(const std::string& path, SessionData& session, std::string& er
       parsed.image_mask.width = mask.value("width", 0);
       parsed.image_mask.height = mask.value("height", 0);
     }
+    if (j.contains("recordings")) {
+      if (!j["recordings"].is_array()) {
+        error = "recordings must be an array";
+        return false;
+      }
+      for (const auto& entry : j["recordings"]) {
+        RecordingEntry recording;
+        recording.id = entry.value("id", "");
+        recording.image_directory = entry.value("image_directory", "");
+        recording.cloud_directory = entry.value("cloud_directory", "");
+        recording.pcd_paths = entry.value("pcd_paths", std::vector<std::string>{});
+        recording.fused_cloud_path = entry.value("fused_cloud_path", "");
+        recording.fusion_complete = entry.value("fusion_complete", false);
+        if (recording.id.empty() || !entry.contains("fusion_params") ||
+            !fusion_params_from_json(entry["fusion_params"], recording.fusion_params)) {
+          error = "invalid recording id or fusion parameters";
+          return false;
+        }
+        if (entry.value("scan_duration_unset", false)) {
+          recording.fusion_params.scan_time.scan_duration.reset();
+        }
+        if (std::any_of(parsed.recordings.begin(), parsed.recordings.end(),
+                        [&](const RecordingEntry& other) { return other.id == recording.id; })) {
+          error = "duplicate recording id: " + recording.id;
+          return false;
+        }
+        if (entry.contains("scan_poses")) {
+          if (!entry["scan_poses"].is_array()) {
+            error = "recording scan poses must be an array";
+            return false;
+          }
+          for (const auto& value : entry["scan_poses"]) {
+            Mat4d pose;
+            if (!load_pose(nlohmann::json{{"pose", value}}, "pose", pose)) {
+              error = "invalid recording scan pose";
+              return false;
+            }
+            recording.scan_poses.push_back(pose);
+          }
+        }
+        if ((recording.fusion_complete && recording.pcd_paths.empty()) ||
+            ((recording.fusion_complete || !recording.scan_poses.empty()) &&
+             recording.scan_poses.size() != recording.pcd_paths.size())) {
+          error = "recording scan pose count does not match scans";
+          return false;
+        }
+        parsed.recordings.push_back(std::move(recording));
+      }
+    }
     parsed.calibration_datasets.clear();
     if (j.contains("calibration_datasets") && j["calibration_datasets"].is_array()) {
       const auto& arr = j["calibration_datasets"];
@@ -776,6 +853,15 @@ bool load_session(const std::string& path, SessionData& session, std::string& er
           oss << "calibration_datasets[" << i << "]: " << ds_error;
           error = oss.str();
           return false;
+        }
+        if (!entry.recording_id.empty()) {
+          const auto recording = std::find_if(parsed.recordings.begin(), parsed.recordings.end(),
+              [&](const RecordingEntry& value) { return value.id == entry.recording_id; });
+          if (recording == parsed.recordings.end() || entry.scan_before >= recording->pcd_paths.size() ||
+              entry.scan_after >= recording->pcd_paths.size() || entry.scan_before > entry.scan_after) {
+            error = "invalid recording reference in calibration dataset";
+            return false;
+          }
         }
         parsed.calibration_datasets.push_back(std::move(entry));
       }

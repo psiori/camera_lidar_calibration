@@ -19,6 +19,7 @@ qt_add_qml_module(clc_app
     ZoomableImageView.qml
     PointCloudViewerPane.qml
     AddDatasetDialog.qml
+    RecordingDialog.qml
     DatasetInputFields.qml
   SOURCES
     range_image_item.cpp
