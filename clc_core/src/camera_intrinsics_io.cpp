@@ -148,8 +148,10 @@ bool load_camera_intrinsics_file(const std::string& path, CameraIntrinsics& came
   if (!node_to_distortion(fs["distortion_coefficients"], camera.distortion_coeffs)) {
     if (!node_to_distortion(fs["D"], camera.distortion_coeffs)) {
       if (!node_to_distortion(fs["distortion_coeffs"], camera.distortion_coeffs)) {
-        if (!node_to_distortion(fs["camera"]["distortion_coeffs"], camera.distortion_coeffs)) {
-          camera.distortion_coeffs = {0, 0, 0, 0, 0};
+        if (!node_to_distortion(fs["dist_coeffs"], camera.distortion_coeffs)) {
+          if (!node_to_distortion(fs["camera"]["distortion_coeffs"], camera.distortion_coeffs)) {
+            camera.distortion_coeffs = {0, 0, 0, 0, 0};
+          }
         }
       }
     }
