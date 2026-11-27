@@ -2,10 +2,12 @@
 
 #include <clc_core/calibration_service.hpp>
 
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
 #include <Eigen/Core>
+#include <Eigen/SVD>
 
 #include "eigen_adapters.hpp"
 #include <vlcal/common/estimate_pose.hpp>
@@ -48,6 +50,13 @@ vlcal::CalibrationResult run_alignment(
     return result;
   }
 
+  if (input.images.size() != input.clouds.size()) {
+    vlcal::CalibrationResult result;
+    result.error = vlcal::CalibrationError::InvalidArgument;
+    result.message = "alignment input counts do not match";
+    return result;
+  }
+
   std::string mask_error;
   if (!validate_alignment_image_masks(input, mask_error)) {
     vlcal::CalibrationResult result;
@@ -55,6 +64,25 @@ vlcal::CalibrationResult run_alignment(
     result.message = mask_error;
     return result;
   }
+
+  // Session files can round rotation entries. Sophus requires a precise
+  // rotation, so repair small rounding errors but reject invalid poses.
+  Eigen::Isometry3d initial_pose = detail::toIsometry(input.init_T_camera_lidar);
+  const Eigen::Matrix3d rotation = initial_pose.linear();
+  const Eigen::Matrix4d matrix = initial_pose.matrix();
+  const Eigen::RowVector4d expected_bottom(0.0, 0.0, 0.0, 1.0);
+  if (!matrix.allFinite() ||
+      (matrix.row(3) - expected_bottom).norm() > 1e-6 ||
+      (rotation.transpose() * rotation - Eigen::Matrix3d::Identity()).norm() > 1e-5 ||
+      std::abs(rotation.determinant() - 1.0) > 1e-5) {
+    vlcal::CalibrationResult result;
+    result.error = vlcal::CalibrationError::InvalidArgument;
+    result.message = "initial alignment has an invalid rotation or transform";
+    return result;
+  }
+  const Eigen::JacobiSVD<Eigen::Matrix3d> svd(rotation, Eigen::ComputeFullU | Eigen::ComputeFullV);
+  initial_pose.linear() = svd.matrixU() * svd.matrixV().transpose();
+  initial_pose.matrix().row(3) = expected_bottom;
 
   std::vector<vlcal::VisualLiDARData::ConstPtr> dataset;
   dataset.reserve(input.images.size());
@@ -72,7 +100,7 @@ vlcal::CalibrationResult run_alignment(
   params.on_progress = on_progress;
   params.is_cancelled = is_cancelled;
   vlcal::VisualCameraCalibration calib(input.camera, dataset, params);
-  return calib.calibrate(detail::toIsometry(input.init_T_camera_lidar));
+  return calib.calibrate(initial_pose);
 }
 
 InitialGuessResult compute_manual_initial_guess(const ManualGuessInput& input) {
