@@ -1,6 +1,7 @@
 # Automatic initial camera–LiDAR alignment
 
-Status: proposed for user approval.
+Status: approved by the user on 2026-12-07. The user subsequently authorized
+focused automated tests during implementation planning.
 
 ## Intent
 
@@ -198,8 +199,10 @@ that a numerically accepted result proves calibration accuracy.
 
 ## Verification and builder decisions
 
-Do not add new tests without asking the user, per repository instructions.
-Update existing tests only where changed behavior requires it. Build with the
+The user authorized focused new automated tests during planning. Cover coordinate
+mapping, full pose recovery with a 3 m offset, bad-match rejection, and preserving
+state after failure or cancellation. Update existing tests where changed behavior
+requires it. Build with the
 module enabled and disabled; run relevant existing checks. With supplied models
 and representative recording data, verify coordinate mapping, later image-time
 viewpoints, shared-pose output, correspondence display/save/load, failure-state
