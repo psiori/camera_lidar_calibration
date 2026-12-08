@@ -653,12 +653,23 @@ ApplicationWindow {
                                 ? "Shift+click a 3D point and/or click the image (either order). Select a row to re-pick one side."
                                 : "Find matches automatically across ready calibration datasets."
                         }
-                        ComboBox {
+                        ColumnLayout {
                             Layout.fillWidth: true
                             enabled: !controller.busyWorking
-                            model: ["Manual correspondences", "Automatic ALIKED + LightGlue"]
-                            currentIndex: controller.initialAlignmentMethod
-                            onActivated: controller.setInitialAlignmentMethod(currentIndex)
+                            Button {
+                                Layout.fillWidth: true
+                                text: "Manual"
+                                checkable: true
+                                checked: controller.initialAlignmentMethod === 0
+                                onClicked: controller.setInitialAlignmentMethod(0)
+                            }
+                            Button {
+                                Layout.fillWidth: true
+                                text: "Automatic (ALIKED + LightGlue)"
+                                checkable: true
+                                checked: controller.initialAlignmentMethod === 1
+                                onClicked: controller.setInitialAlignmentMethod(1)
+                            }
                         }
                         RowLayout {
                             visible: controller.initialAlignmentMethod === 1
@@ -695,7 +706,8 @@ ApplicationWindow {
                             }
                         }
                         Button {
-                            text: "Compute initial alignment"
+                            text: controller.initialAlignmentMethod === 1
+                                  ? "Run automatic alignment" : "Compute manual alignment"
                             enabled: controller.canComputeInitialAlignment && !controller.busyWorking
                             onClicked: controller.computeInitialAlignment()
                             ToolTip.visible: hovered
