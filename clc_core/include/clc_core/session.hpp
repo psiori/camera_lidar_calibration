@@ -89,6 +89,7 @@ struct SessionData {
   bool extrinsic_available = false;
   std::string intrinsics_path;
   std::string automatic_model_directory;
+  bool lidar_mounted_upside_down = false;
   int automatic_ransac_iterations = 20000;
   double automatic_pixel_threshold = 5.0;
   int automatic_min_inliers = 12;

@@ -6,8 +6,8 @@
 #include <opencv2/imgcodecs.hpp>
 #include <iostream>
 int main(int argc, char** argv) {
-  if (argc != 3) {
-    std::cerr << "usage: smoke session.yaml model-directory\n";
+  if (argc != 3 && !(argc == 4 && std::string(argv[3]) == "--upside-down")) {
+    std::cerr << "usage: smoke session.yaml model-directory [--upside-down]\n";
     return 2;
   }
   clc::SessionData session;
@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
   input.options.matcher_path = std::string(argv[2]) + "/lightglue.onnx";
   input.options.manifest_path = std::string(argv[2]) + "/model_contract.json";
   input.options.equirectangular_camera = session.camera.model == "equirectangular";
+  input.options.lidar_mounted_upside_down = argc == 4 || session.lidar_mounted_upside_down;
   for (const auto& ds : session.calibration_datasets) {
     auto it = std::find_if(session.recordings.begin(), session.recordings.end(),
                            [&](const auto& r) { return r.id == ds.recording_id; });
@@ -47,10 +48,19 @@ int main(int argc, char** argv) {
   auto result = clc::compute_automatic_initial_guess(
       input, [](const auto& s) { std::cout << s << std::endl; }, []() { return false; });
   std::cout << "ok=" << result.ok << " message=" << result.message << '\n';
-  for (const auto& d : result.datasets)
-    std::cout << d.id << " candidates=" << d.candidate_count << " inliers=" << d.inlier_count << '\n';
-  if (!result.ok) return 1;
   auto gt = session.T_camera_lidar;
+  for (const auto& d : result.datasets) {
+    int reference_inliers = 0;
+    for (const auto& c : d.correspondences) {
+      clc::Vec3d point = clc::transformPoint(gt, {c.x, c.y, c.z});
+      if (point.z <= 0) continue;
+      auto pixel = input.camera->project(Eigen::Vector3d(point.x, point.y, point.z));
+      if ((pixel - Eigen::Vector2d(c.u, c.v)).norm() < 10.0) ++reference_inliers;
+    }
+    std::cout << d.id << " candidates=" << d.candidate_count << " inliers=" << d.inlier_count
+              << " within 10px of reference=" << reference_inliers << '\n';
+  }
+  if (!result.ok) return 1;
   double trans = 0, rot = 0;
   for (int r = 0; r < 3; ++r) {
     trans += std::pow(result.T_camera_lidar(r, 3) - gt(r, 3), 2);

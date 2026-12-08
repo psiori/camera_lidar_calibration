@@ -684,7 +684,7 @@ bool save_session(const std::string& path, const SessionData& session_in) {
   save_pose(j, "T_camera_lidar_initial", session.T_camera_lidar_initial);
   j["extrinsic_available"] = session.extrinsic_available;
   j["automatic_model_directory"] = session.automatic_model_directory;
-  j["automatic_alignment"] = {{"ransac_iterations",session.automatic_ransac_iterations}, {"pixel_threshold",session.automatic_pixel_threshold}, {"min_inliers",session.automatic_min_inliers}, {"min_fraction",session.automatic_min_fraction}};
+  j["automatic_alignment"] = {{"ransac_iterations",session.automatic_ransac_iterations}, {"pixel_threshold",session.automatic_pixel_threshold}, {"min_inliers",session.automatic_min_inliers}, {"min_fraction",session.automatic_min_fraction}, {"lidar_mounted_upside_down",session.lidar_mounted_upside_down}};
   j["calibration_params"] = calibration_params_to_json(session.calibration_params);
   YAML::Emitter out;
   emit_yaml(out, j);
@@ -729,6 +729,7 @@ bool load_session(const std::string& path, SessionData& session, std::string& er
     parsed.automatic_model_directory = j.value("automatic_model_directory", "");
     if (j.contains("automatic_alignment")) {
       const auto& a=j.at("automatic_alignment");
+      parsed.lidar_mounted_upside_down=a.value("lidar_mounted_upside_down",false);
       parsed.automatic_ransac_iterations=a.value("ransac_iterations",20000);
       parsed.automatic_pixel_threshold=a.value("pixel_threshold",5.0);
       parsed.automatic_min_inliers=a.value("min_inliers",12);

@@ -53,6 +53,18 @@ int main() {
     std::cerr << "hidden point survived at high angular resolution\n";
     return 1;
   }
+  clc::IntensityProjection fine;
+  fine.intensity = cv::Mat::zeros(2, 2, CV_64FC1);
+  fine.point_indices = cv::Mat(2, 2, CV_32SC1, cv::Scalar(-1));
+  fine.point_indices.at<int>(0, 0) = 1;
+  fine.intensity.at<double>(0, 0) = 0.8;
+  fine.point_indices.at<int>(1, 1) = 0;
+  fine.intensity.at<double>(1, 1) = 0.2;
+  auto coarse = clc::coarsen_intensity_panorama(fine, occlusion_cloud, 2);
+  if (coarse.point_indices.at<int>(0, 0) != 0 || std::abs(coarse.intensity.at<double>(0, 0) - 0.2) > 1e-12) {
+    std::cerr << "coarse depth buffer did not keep the nearest point\n";
+    return 1;
+  }
   std::vector<Eigen::Vector4d> bad_pts{{NAN, 0, 1, 1}};
   auto bad = std::make_shared<vlcal::FrameCPU>(bad_pts);
   bad->add_intensities(std::vector<double>{0.5});

@@ -683,6 +683,16 @@ ApplicationWindow {
                             }
                             Button { text: "Browse…"; enabled: !controller.busyWorking; onClicked: controller.browseAutomaticModelDirectory() }
                         }
+                        CheckBox {
+                            visible: controller.initialAlignmentMethod === 1
+                            text: "LiDAR mounted upside down"
+                            checked: controller.lidarMountedUpsideDown
+                            enabled: !controller.busyWorking
+                            onClicked: controller.lidarMountedUpsideDown = checked
+                            ToolTip.visible: hovered
+                            ToolTip.text: "Rotate the LiDAR matching views by 180° around their viewing direction."
+                            ToolTip.delay: root.tooltipDelayMs
+                        }
                         Expansion {
                             title: "Automatic alignment settings"
                             expanded: false

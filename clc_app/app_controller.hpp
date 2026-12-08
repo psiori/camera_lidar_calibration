@@ -187,6 +187,7 @@ class AppController : public QObject {
   Q_PROPERTY(QString initialAlignmentBlockReason READ initialAlignmentBlockReason NOTIFY correspondencesChanged)
   Q_PROPERTY(bool manualInitialGuessSupportsMultiDataset READ manualInitialGuessSupportsMultiDataset CONSTANT)
   /// 0 = manual correspondences, 1 = feature match stub.
+  Q_PROPERTY(bool lidarMountedUpsideDown READ lidarMountedUpsideDown WRITE setLidarMountedUpsideDown NOTIFY correspondencesChanged)
   Q_PROPERTY(QString automaticModelDirectory READ automaticModelDirectory WRITE setAutomaticModelDirectory NOTIFY correspondencesChanged)
   Q_PROPERTY(int automaticRansacIterations READ automaticRansacIterations WRITE setAutomaticRansacIterations NOTIFY correspondencesChanged)
   Q_PROPERTY(double automaticPixelThreshold READ automaticPixelThreshold WRITE setAutomaticPixelThreshold NOTIFY correspondencesChanged)
@@ -297,6 +298,8 @@ public:
   int initialAlignmentMethod() const { return initial_alignment_method_; }
   QString automaticModelDirectory() const { return QString::fromStdString(session_.automatic_model_directory); }
   void setAutomaticModelDirectory(const QString& path);
+  bool lidarMountedUpsideDown() const { return session_.lidar_mounted_upside_down; }
+  void setLidarMountedUpsideDown(bool value);
   int automaticRansacIterations() const { return session_.automatic_ransac_iterations; }
   double automaticPixelThreshold() const { return session_.automatic_pixel_threshold; }
   int automaticMinInliers() const { return session_.automatic_min_inliers; }

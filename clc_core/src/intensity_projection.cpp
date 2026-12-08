@@ -4,6 +4,7 @@
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace clc {
@@ -69,6 +70,35 @@ IntensityProjection render_intensity_panorama(const vlcal::FrameCPU::ConstPtr& c
     }
   }
   return {images.first, images.second};
+}
+
+IntensityProjection coarsen_intensity_panorama(const IntensityProjection& source,
+                                               const vlcal::FrameCPU::ConstPtr& cloud, int factor) {
+  if (!cloud || factor < 1 || source.point_indices.empty() || source.point_indices.type() != CV_32SC1 ||
+      source.intensity.type() != CV_64FC1 || source.intensity.size() != source.point_indices.size() ||
+      source.point_indices.cols % factor || source.point_indices.rows % factor)
+    throw std::invalid_argument("invalid intensity panorama for coarsening");
+  const int width = source.point_indices.cols / factor, height = source.point_indices.rows / factor;
+  IntensityProjection result{cv::Mat::zeros(height, width, CV_64FC1),
+                             cv::Mat(height, width, CV_32SC1, cv::Scalar(-1))};
+  for (int y = 0; y < height; ++y)
+    for (int x = 0; x < width; ++x) {
+      double nearest = std::numeric_limits<double>::infinity();
+      for (int dy = 0; dy < factor; ++dy)
+        for (int dx = 0; dx < factor; ++dx) {
+          const int sy = y * factor + dy, sx = x * factor + dx;
+          const int index = source.point_indices.at<int>(sy, sx);
+          if (index < 0) continue;
+          if (index >= cloud->size()) throw std::invalid_argument("invalid panorama point index");
+          const double depth = cloud->points[index].head<3>().squaredNorm();
+          if (depth < nearest) {
+            nearest = depth;
+            result.point_indices.at<int>(y, x) = index;
+            result.intensity.at<double>(y, x) = source.intensity.at<double>(sy, sx);
+          }
+        }
+    }
+  return result;
 }
 
 bool lookup_projected_point(const IntensityProjection& projection, const cv::Point2f& pixel, int& index) {

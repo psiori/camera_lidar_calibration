@@ -4876,6 +4876,12 @@ void AppController::setAutomaticModelDirectory(const QString& path) {
   emit correspondencesChanged();
 }
 
+void AppController::setLidarMountedUpsideDown(bool value) {
+  if (worker_running_) return;
+  session_.lidar_mounted_upside_down = value;
+  emit correspondencesChanged();
+}
+
 void AppController::setAutomaticRansacIterations(int value) {
   if (worker_running_ || value < 1 || value > 1000000) return;
   session_.automatic_ransac_iterations = value;
@@ -4963,6 +4969,7 @@ void AppController::computeInitialAlignment() {
   input.camera = camera::create_camera(session_.camera.model, session_.camera.intrinsics,
                                        session_.camera.distortion_coeffs);
   input.options.equirectangular_camera = session_.camera.model == "equirectangular";
+  input.options.lidar_mounted_upside_down = session_.lidar_mounted_upside_down;
   input.options.iterations = session_.automatic_ransac_iterations;
   input.options.pixel_threshold = session_.automatic_pixel_threshold;
   input.options.min_inliers = session_.automatic_min_inliers;

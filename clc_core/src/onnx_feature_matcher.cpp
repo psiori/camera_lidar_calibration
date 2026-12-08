@@ -3,6 +3,7 @@
 #include <clc_core/intensity_projection.hpp>
 #include "eigen_adapters.hpp"
 #include "unique_inliers.hpp"
+#include "matching_views.hpp"
 #include <onnxruntime_cxx_api.h>
 #include <opencv2/imgproc.hpp>
 #include <nlohmann/json.hpp>
@@ -76,28 +77,22 @@ ImageInput prepare(const cv::Mat& src, int size) {
 struct PanoramaView {
   cv::Mat image, map_x, map_y;
 };
-PanoramaView perspective_view(const cv::Mat& panorama, int size, double yaw, double elevation, int roll) {
-  const Eigen::Vector3d forward(std::cos(elevation) * std::cos(yaw), std::cos(elevation) * std::sin(yaw),
-                                std::sin(elevation));
-  Eigen::Vector3d right(std::sin(yaw), -std::cos(yaw), 0);
-  Eigen::Vector3d down = forward.cross(right);
-  const double angle = roll * M_PI / 2;
-  const Eigen::Vector3d base_right = right, base_down = down;
-  right = base_right * std::cos(angle) + base_down * std::sin(angle);
-  down = base_down * std::cos(angle) - base_right * std::sin(angle);
+PanoramaView equirectangular_view(const cv::Mat& panorama, int size, double yaw, double elevation,
+                                  bool upside_down) {
+  constexpr double field_of_view = 140.0 * M_PI / 180.0;
   PanoramaView view;
   view.map_x.create(size, size, CV_32F);
   view.map_y.create(size, size, CV_32F);
-  for (int y = 0; y < size; ++y)
+  for (int y = 0; y < size; ++y) {
     for (int x = 0; x < size; ++x) {
-      Eigen::Vector3d ray = forward + right * ((x - (size - 1) * 0.5) / (size * 0.5)) +
-                            down * ((y - (size - 1) * 0.5) / (size * 0.5));
-      double lon = std::atan2(ray.x(), ray.z());
-      double lat = std::asin(std::clamp(ray.y() / ray.norm(), -1.0, 1.0));
-      view.map_x.at<float>(y, x) = static_cast<float>((0.5 + lon / (2 * M_PI)) * panorama.cols);
-      view.map_y.at<float>(y, x) =
-          static_cast<float>(std::clamp((0.5 + lat / M_PI) * panorama.rows, 0.0, double(panorama.rows - 1)));
+      const double longitude = ((x + 0.5) / size - 0.5) * field_of_view;
+      const double latitude = ((y + 0.5) / size - 0.5) * field_of_view;
+      const Eigen::Vector3d ray = matching_view_ray(yaw, elevation, longitude, latitude, upside_down);
+      const Eigen::Vector2d pixel = matching_panorama_pixel(ray, panorama.cols, panorama.rows);
+      view.map_x.at<float>(y, x) = static_cast<float>(pixel.x());
+      view.map_y.at<float>(y, x) = static_cast<float>(pixel.y());
     }
+  }
   cv::remap(panorama, view.image, view.map_x, view.map_y, cv::INTER_LINEAR, cv::BORDER_WRAP);
   return view;
 }
@@ -170,8 +165,11 @@ AutomaticAlignmentResult compute_automatic_initial_guess_enabled(
       if (ds.image.empty() || !ds.cloud ||
           (!ds.image_mask.empty() && ds.image_mask.size() != size_t(ds.image.rows) * ds.image.cols))
         throw std::runtime_error("invalid dataset " + ds.id);
-      auto panorama =
-          render_intensity_panorama(ds.cloud, input.options.panorama_width, input.options.panorama_height);
+      const int depth_factor =
+          input.options.panorama_width < 2048 && input.options.panorama_height < 1024 ? 2 : 1;
+      auto panorama = render_intensity_panorama(ds.cloud, input.options.panorama_width * depth_factor,
+                                                input.options.panorama_height * depth_factor);
+      if (depth_factor > 1) panorama = coarsen_intensity_panorama(panorama, ds.cloud, depth_factor);
       cv::Mat lidar;
       panorama.intensity.convertTo(lidar, CV_8U, 255.0);
       auto camera_image = prepare(ds.image, size);
@@ -259,20 +257,18 @@ AutomaticAlignmentResult compute_automatic_initial_guess_enabled(
             if (fit.inliers[i]) candidates.push_back(local[i]);
       };
       match_view(lidar, {}, {});
-      for (int pitch = -1; pitch <= 1; ++pitch)
-        for (int yaw = 0; yaw < 8; ++yaw)
-          for (int roll = 0; roll < 4; ++roll) {
-            if (progress && roll == 0)
-              progress("Matching " + ds.id + " (view " + std::to_string((pitch + 1) * 32 + yaw * 4 + 1) +
-                       "/96)");
-            if (cancelled && cancelled()) {
-              result.cancelled = true;
-              result.message = "cancelled";
-              return result;
-            }
-            auto view = perspective_view(lidar, size, yaw * M_PI / 4, pitch * M_PI / 4, roll);
-            match_view(view.image, view.map_x, view.map_y);
-          }
+      const auto views = matching_views();
+      for (size_t i = 0; i < views.size(); ++i) {
+        if (progress) progress("Matching " + ds.id + " (view " + std::to_string(i + 1) + "/24)");
+        if (cancelled && cancelled()) {
+          result.cancelled = true;
+          result.message = "cancelled";
+          return result;
+        }
+        auto view = equirectangular_view(lidar, size, views[i].yaw, views[i].elevation,
+                                         input.options.lidar_mounted_upside_down);
+        match_view(view.image, view.map_x, view.map_y);
+      }
       std::stable_sort(candidates.begin(), candidates.end(),
                        [](const auto& x, const auto& y) { return x.score > y.score; });
       std::set<std::pair<int, int>> unique;

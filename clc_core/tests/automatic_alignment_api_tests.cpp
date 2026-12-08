@@ -51,6 +51,10 @@ int main() {
     }
   }
   clc::SessionData session;
+  if (session.lidar_mounted_upside_down) {
+    std::cerr << "upside-down should default to false\n";
+    return 1;
+  }
   clc::DatasetEntry a;
   a.id = "a";
   a.correspondences.push_back({1, 2, 3, 4, 5});
@@ -77,6 +81,7 @@ int main() {
   }
   auto path = std::filesystem::temp_directory_path() / "clc_auto_alignment_session_test.yaml";
   session.automatic_model_directory = "/models/test";
+  session.lidar_mounted_upside_down = true;
   session.automatic_ransac_iterations = 3210;
   session.automatic_pixel_threshold = 7.5;
   session.automatic_min_inliers = 15;
@@ -89,9 +94,9 @@ int main() {
   }
   clc::SessionData loaded;
   if (!clc::load_session(path.string(), loaded, error) ||
-      (loaded.automatic_model_directory != "/models/test" || loaded.automatic_ransac_iterations != 3210 ||
-       loaded.automatic_pixel_threshold != 7.5 || loaded.automatic_min_inliers != 15 ||
-       loaded.automatic_min_fraction != 0.15)) {
+      (!loaded.lidar_mounted_upside_down || loaded.automatic_model_directory != "/models/test" ||
+       loaded.automatic_ransac_iterations != 3210 || loaded.automatic_pixel_threshold != 7.5 ||
+       loaded.automatic_min_inliers != 15 || loaded.automatic_min_fraction != 0.15)) {
     std::cerr << "session load failed: " << error << "\n";
     return 1;
   }

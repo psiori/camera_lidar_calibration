@@ -88,12 +88,15 @@ with invented 3D coordinates. Use nearest-pixel lookup with a documented roundin
 rule; do not interpolate point indices. Filter invalid coordinates and excluded
 camera-mask pixels, and deduplicate repeated pixel/point pairs.
 
-Full panorama rendering remains available. The user approved automatic perspective
-view search from the same image-time LiDAR origin on 2026-12-07 after the supplied
-recording showed insufficient matches from the full panorama. Perspective views
-must retain the source-point mapping and cover unknown directions and roll. Alternate
-seam positions, local cloud windows, and additional visibility filtering remain
-possible follow-up work. Full directional coverage
+Full panorama rendering remains available. On 2026-12-08 the user selected 24
+upright equirectangular views of 140° each, at eight horizontal directions and
+three elevations (−45°, 0°, and +45°). All views use the image-time LiDAR origin
+and retain the source-point mapping. A persisted “LiDAR mounted upside down”
+checkbox selects a 180° rotation about each view direction, without changing
+point coordinates or the LiDAR pose. The matching panorama is 1024×512; its
+visibility buffer is rendered at 2048×1024 and reduced by retaining the nearest
+surviving source point. Alternate seam positions,
+local cloud windows, and additional visibility filtering remain possible follow-up work. Full directional coverage
 does not guarantee matching success: panorama distortion, missing surfaces,
 moving objects, drift, and the camera–LiDAR offset remain relevant.
 
