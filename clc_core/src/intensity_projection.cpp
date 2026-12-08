@@ -2,6 +2,7 @@
 #include <camera/create_camera.hpp>
 #include <vlcal/preprocess/generate_lidar_image.hpp>
 #include <Eigen/Geometry>
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -37,6 +38,34 @@ IntensityProjection render_intensity_panorama(const vlcal::FrameCPU::ConstPtr& c
       if (existing >= 0 && cloud->points[existing].head<3>().squaredNorm() <= point.squaredNorm()) continue;
       images.second.at<int>(v, u) = i;
       images.first.at<double>(v, u) = cloud->intensities[i];
+    }
+  }
+  // A sparse foreground surface may leave gaps between samples. Compare each
+  // return with the nearest return in adjacent angular pixels as well as its
+  // own pixel. Keep a depth tolerance to avoid erasing sloped surfaces.
+  const cv::Mat source_indices = images.second.clone();
+  // Match the angular footprint of one pixel at the standard 2048×1024 size.
+  const int radius_x = width / 2048;
+  const int radius_y = height / 1024;
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const int current = source_indices.at<int>(y, x);
+      if (current < 0) continue;
+      double closest = cloud->points[current].head<3>().norm();
+      for (int dy = -radius_y; dy <= radius_y; ++dy) {
+        const int ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (int dx = -radius_x; dx <= radius_x; ++dx) {
+          const int nx = (x + dx + width) % width;
+          const int neighbor = source_indices.at<int>(ny, nx);
+          if (neighbor >= 0) closest = std::min(closest, cloud->points[neighbor].head<3>().norm());
+        }
+      }
+      const double depth = cloud->points[current].head<3>().norm();
+      if (depth > closest + 0.1 + 0.02 * closest) {
+        images.second.at<int>(y, x) = -1;
+        images.first.at<double>(y, x) = 0.0;
+      }
     }
   }
   return {images.first, images.second};
