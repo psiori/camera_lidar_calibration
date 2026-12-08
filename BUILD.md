@@ -135,3 +135,27 @@ cmake --build build --target clc_mask_editor_polygon_test
 | glim | psiori/glim | feature/camera-lidar-calibration-libs |
 | direct_visual_lidar_calibration | psiori/direct_visual_lidar_calibration | feature/camera-lidar-calibration-libs |
 | camera_lidar_calibration | psiori/camera_lidar_calibration | feature/camera-lidar-calibration-libs |
+
+### Optional automatic initial alignment
+
+Install ONNX Runtime 1.32 or newer with its C++ headers and CMake package. On
+macOS, `brew install onnxruntime` provides these. Conan supplies OpenGV and
+OpenSSL when the optional feature is enabled. Build a separate tree with:
+
+```bash
+CALIB_AUTO_INITIAL_ALIGNMENT=True CALIB_BUILD_DIR="$PWD/build-auto" \
+  bash scripts/build-app.sh
+```
+
+Prepare the models using [the offline export instructions](tools/automatic_alignment/README.md).
+Choose the resulting model directory under **Initial alignment**, select
+**Automatic ALIKED + LightGlue**, and compute the initial alignment. The app
+uses each ready calibration image and its image-time LiDAR pose. It searches
+perspective views and a full panorama, estimates one transform, and replaces
+participating correspondence lists only on success. Run NID separately if
+further refinement is needed. The search can take several minutes on CPU; Cancel
+stops between model calls and during pose estimation.
+
+The model exporter uses Python through `uv`; the application does not require
+Python at runtime. The automatic path remains unavailable when the build option
+is off. A successful fit is an initial estimate: inspect the overlay before NID.

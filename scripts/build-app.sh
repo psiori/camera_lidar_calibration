@@ -23,6 +23,8 @@
 #   CALIB_BRANCH       — Git branch for the app repo.
 #   GITHUB_ORG         — GitHub org for cloning.
 #   CALIB_MARCH_NATIVE — Enable -march=native in the app build (default: True).
+#   CALIB_AUTO_INITIAL_ALIGNMENT — Build the optional ONNX matcher (default: False).
+#   CALIB_BUILD_DIR — Override the output build directory.
 #
 set -euo pipefail
 
@@ -33,12 +35,13 @@ CALIB_BRANCH="${CALIB_BRANCH:-feature/camera-lidar-calibration-libs}"
 GITHUB_ORG="${GITHUB_ORG:-psiori}"
 CONAN_HOME="${CONAN_HOME:-$HOME/.calib-conan}"
 CALIB_MARCH_NATIVE="${CALIB_MARCH_NATIVE:-True}"
+CALIB_AUTO_INITIAL_ALIGNMENT="${CALIB_AUTO_INITIAL_ALIGNMENT:-False}"
 CMAKE_MARCH_NATIVE=OFF
 if [[ "${CALIB_MARCH_NATIVE}" == "True" || "${CALIB_MARCH_NATIVE}" == "ON" || "${CALIB_MARCH_NATIVE}" == "1" ]]; then
   CMAKE_MARCH_NATIVE=ON
 fi
-APP_REPO="${CALIB_SRC}/camera_lidar_calibration"
-BUILD_DIR="${APP_REPO}/build"
+APP_REPO="${CLC_ROOT}"
+BUILD_DIR="${CALIB_BUILD_DIR:-${APP_REPO}/build}"
 
 export CONAN_HOME
 
@@ -47,7 +50,7 @@ if ! command -v conan >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ ! -d "${APP_REPO}/.git" ]]; then
+if ! git -C "${APP_REPO}" rev-parse --git-dir >/dev/null 2>&1; then
   git clone --branch "${CALIB_BRANCH}" \
     "git@github.com:${GITHUB_ORG}/camera_lidar_calibration.git" "${APP_REPO}"
 fi
@@ -57,7 +60,7 @@ bash "${SCRIPT_DIR}/ensure-brew-deps.sh"
 brew_cmake_prefix_path() {
   local prefix path="" opt
   prefix="$(brew --prefix)"
-  for opt in qt@6 qt opencv@4 libomp; do
+  for opt in qt@6 qt opencv@4 libomp onnxruntime; do
     if [[ -d "${prefix}/opt/${opt}" ]]; then
       if [[ -n "${path}" ]]; then
         path="${path};${prefix}/opt/${opt}"
@@ -88,13 +91,14 @@ if [[ ! -d "${CONAN_HOME}/p" ]] && ! conan list "gtsam/4.3a1" 2>/dev/null | grep
   exit 1
 fi
 
-conan install "${APP_REPO}" \
+CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}" conan install "${APP_REPO}" \
   --build=missing \
   -s build_type=Release \
   "${PROFILE_ARGS[@]}" \
   "${MACOS_TOOLCHAIN_CONF[@]}" \
   -of "${BUILD_DIR}" \
   -o "camera_lidar_calibration/*:build_clc_app=True" \
+  -o "camera_lidar_calibration/*:build_auto_initial_alignment=${CALIB_AUTO_INITIAL_ALIGNMENT}" \
   -o "camera_lidar_calibration/*:build_with_march_native=${CALIB_MARCH_NATIVE}" \
   -o "camera_lidar_calibration/*:clc_dev_build=False" \
   -o "vlcal_align/*:shared=False" \
@@ -130,6 +134,7 @@ cmake -S "${APP_REPO}" -B "${BUILD_DIR}" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="${GENERATORS_DIR}/conan_toolchain.cmake" \
   -DCMAKE_PREFIX_PATH="${BREW_PREFIX_PATH};${GENERATORS_DIR}" \
   -DCLC_DEV_BUILD=OFF \
+  -DBUILD_CLC_AUTO_INITIAL_ALIGNMENT="${CALIB_AUTO_INITIAL_ALIGNMENT}" \
   -DBUILD_WITH_MARCH_NATIVE="${CMAKE_MARCH_NATIVE}" \
   "${CMAKE_EXTRA_ARGS[@]}"
 

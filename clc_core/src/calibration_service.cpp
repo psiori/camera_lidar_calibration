@@ -138,13 +138,11 @@ InitialGuessResult compute_manual_initial_guess(const ManualGuessInput& input) {
 
 InitialGuessResult compute_initial_guess(InitialGuessMethod method) {
   InitialGuessResult result;
-  if (method == InitialGuessMethod::FeatureMatchStub) {
-    result.ok = false;
-    result.message = "ALIKED + LightGlue integration not implemented";
+  if(method==InitialGuessMethod::FeatureMatchStub) {
+    result.message="Use compute_automatic_initial_guess with datasets and models";
     return result;
   }
-  result.ok = true;
-  return result;
+  result.ok=true;return result;
 }
 
 }  // namespace clc

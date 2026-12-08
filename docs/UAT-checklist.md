@@ -55,3 +55,19 @@ CLI spot-check (optional, `sequence2_short` sample data): integrator voxel `0.01
 - [ ] With blend &gt; 0, colormap drag may lag slightly but final colors match on slider release
 - [ ] Pointer over 3D view: `f` flies to point under cursor; `+` / `-` adjust point size; `h` frames cloud
 - [ ] Left-drag up pitches view forward (PCL-style); overlay sliders still usable without stealing keys while dragging
+
+## Automatic initial alignment
+
+- Build with `CALIB_AUTO_INITIAL_ALIGNMENT=True` and prepare a verified model
+  directory using `tools/automatic_alignment/README.md`.
+- Load a session with camera intrinsics and at least one ready calibration
+  image/cloud pair. Select automatic alignment and the model directory.
+- Compute alignment and check the reported candidate/inlier counts for each
+  participating dataset. Inspect the overlay and correspondence rows before
+  running the separate NID refinement.
+- Run a second time and confirm the participating lists are replaced rather
+  than appended. Confirm skipped datasets keep their existing lists.
+- Cancel a run during view search and confirm that the previous transform and
+  correspondence lists remain unchanged. Repeat with a missing or altered model.
+- For a recording with multiple images, inspect an early and a later pairing to
+  check that each uses its image-time LiDAR pose.

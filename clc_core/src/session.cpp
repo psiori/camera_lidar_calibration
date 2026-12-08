@@ -683,6 +683,8 @@ bool save_session(const std::string& path, const SessionData& session_in) {
                          {"transform", worldmodel_transform(inverseRigid(session.T_camera_lidar))}};
   save_pose(j, "T_camera_lidar_initial", session.T_camera_lidar_initial);
   j["extrinsic_available"] = session.extrinsic_available;
+  j["automatic_model_directory"] = session.automatic_model_directory;
+  j["automatic_alignment"] = {{"ransac_iterations",session.automatic_ransac_iterations}, {"pixel_threshold",session.automatic_pixel_threshold}, {"min_inliers",session.automatic_min_inliers}, {"min_fraction",session.automatic_min_fraction}};
   j["calibration_params"] = calibration_params_to_json(session.calibration_params);
   YAML::Emitter out;
   emit_yaml(out, j);
@@ -724,6 +726,15 @@ bool load_session(const std::string& path, SessionData& session, std::string& er
     parsed.camera.intrinsics = cam["intrinsics"].get<std::vector<double>>();
     parsed.camera.distortion_coeffs = cam["distortion_coeffs"].get<std::vector<double>>();
     parsed.intrinsics_path = j.value("intrinsics_path", "");
+    parsed.automatic_model_directory = j.value("automatic_model_directory", "");
+    if (j.contains("automatic_alignment")) {
+      const auto& a=j.at("automatic_alignment");
+      parsed.automatic_ransac_iterations=a.value("ransac_iterations",20000);
+      parsed.automatic_pixel_threshold=a.value("pixel_threshold",5.0);
+      parsed.automatic_min_inliers=a.value("min_inliers",12);
+      parsed.automatic_min_fraction=a.value("min_fraction",0.1);
+      if(parsed.automatic_ransac_iterations<1 || parsed.automatic_ransac_iterations>1000000 || !std::isfinite(parsed.automatic_pixel_threshold) || parsed.automatic_pixel_threshold<=0 || parsed.automatic_pixel_threshold>1000 || parsed.automatic_min_inliers<3 || parsed.automatic_min_inliers>100000 || !std::isfinite(parsed.automatic_min_fraction) || parsed.automatic_min_fraction<0 || parsed.automatic_min_fraction>1) {error="invalid automatic alignment settings";return false;}
+    }
     if (j.contains("reference_scan")) {
       parsed.reference_scan_width = j["reference_scan"].value("width", 0);
       parsed.reference_scan_height = j["reference_scan"].value("height", 0);

@@ -50,6 +50,8 @@ struct ManualGuessInput {
 
 InitialGuessResult compute_manual_initial_guess(const ManualGuessInput& input);
 
+// Legacy compatibility entry point; automatic alignment requires the input-bearing API.
 InitialGuessResult compute_initial_guess(InitialGuessMethod method);
+
 
 }  // namespace clc

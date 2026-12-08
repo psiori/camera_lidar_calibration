@@ -1,6 +1,7 @@
 # Automatic initial camera–LiDAR alignment
 
-Status: proposed for user approval.
+Status: approved by the user on 2026-12-07. The user subsequently authorized
+focused automated tests during implementation planning.
 
 ## Intent
 
@@ -87,9 +88,12 @@ with invented 3D coordinates. Use nearest-pixel lookup with a documented roundin
 rule; do not interpolate point indices. Filter invalid coordinates and excluded
 camera-mask pixels, and deduplicate repeated pixel/point pairs.
 
-Full panorama rendering is the first version. Perspective tiles, alternate seam
-positions, local cloud windows, and further visibility filtering are possible
-follow-up work if real data shows insufficient matches. Full directional coverage
+Full panorama rendering remains available. The user approved automatic perspective
+view search from the same image-time LiDAR origin on 2026-12-07 after the supplied
+recording showed insufficient matches from the full panorama. Perspective views
+must retain the source-point mapping and cover unknown directions and roll. Alternate
+seam positions, local cloud windows, and additional visibility filtering remain
+possible follow-up work. Full directional coverage
 does not guarantee matching success: panorama distortion, missing surfaces,
 moving objects, drift, and the camera–LiDAR offset remain relevant.
 
@@ -198,8 +202,10 @@ that a numerically accepted result proves calibration accuracy.
 
 ## Verification and builder decisions
 
-Do not add new tests without asking the user, per repository instructions.
-Update existing tests only where changed behavior requires it. Build with the
+The user authorized focused new automated tests during planning. Cover coordinate
+mapping, full pose recovery with a 3 m offset, bad-match rejection, and preserving
+state after failure or cancellation. Update existing tests where changed behavior
+requires it. Build with the
 module enabled and disabled; run relevant existing checks. With supplied models
 and representative recording data, verify coordinate mapping, later image-time
 viewpoints, shared-pose output, correspondence display/save/load, failure-state

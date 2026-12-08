@@ -26,6 +26,7 @@
 
 #include <clc_core/calibration_providers.hpp>
 #include <clc_core/calibration_service.hpp>
+#include <clc_core/automatic_alignment.hpp>
 #include <clc_core/camera_intrinsics_io.hpp>
 #include <clc_core/colormap.hpp>
 #include <clc_core/dataset_util.hpp>
@@ -284,6 +285,7 @@ void AppController::joinWorker() {
 /// Update busy flag and gizmo interaction state.
 void AppController::setWorkerRunning(bool running) {
   const bool was = worker_running_.exchange(running);
+  if (!running) automatic_alignment_running_=false;
   if (was != running) {
     emit busyWorkingChanged();
     emit calibrationDatasetsChanged();
@@ -923,11 +925,13 @@ bool AppController::manualInitialGuessSupportsMultiDataset() const {
 
 /// Update Initial Alignment Method (QML property backing).
 void AppController::setInitialAlignmentMethod(int method) {
+  if (worker_running_) return;
   if (initial_alignment_method_ == method) {
     return;
   }
   initial_alignment_method_ = method;
   emit initialAlignmentMethodChanged();
+  emit correspondencesChanged();
 }
 
 /// Update Mask Preview Dataset Index (QML property backing).
@@ -1550,8 +1554,13 @@ bool AppController::canComputeInitialAlignment() const {
 }
 
 QString AppController::initialAlignmentBlockReason() const {
-  if (session_.camera.intrinsics.size() != 4) {
+  if (session_.camera.intrinsics.empty() || (initial_alignment_method_ == 0 && session_.camera.intrinsics.size() != 4)) {
     return QStringLiteral("Load camera intrinsics to compute initial alignment.");
+  }
+  if (initial_alignment_method_ == 1) {
+    if (!clc::automatic_alignment_available()) return QStringLiteral("Automatic matching is not enabled in this build.");
+    if (session_.automatic_model_directory.empty()) return QStringLiteral("Choose a model directory.");
+    return {};
   }
   const int count = correspondenceCount();
   if (count < 3) {
@@ -1569,6 +1578,7 @@ void AppController::setSelectedCorrespondenceRow(int global_row) {
 
 /// AppController::deleteCorrespondenceRow implementation.
 void AppController::deleteCorrespondenceRow(int global_row) {
+  if (worker_running_) return;
   if (main_work_tab_ != 1) {
     return;
   }
@@ -4789,6 +4799,7 @@ void AppController::onPointPicked(double x, double y, double z) {
 
 /// AppController::pickImageCorrespondence implementation.
 void AppController::pickImageCorrespondence(double u, double v) {
+  if (worker_running_) return;
   if (main_work_tab_ != 1 || !pickingAllowed()) {
     return;
   }
@@ -4846,6 +4857,7 @@ void AppController::pickImageCorrespondence(double u, double v) {
 
 /// Reset Correspondences to empty defaults.
 void AppController::clearCorrespondences() {
+  if (worker_running_) return;
   ensureActiveCalibrationDataset();
   const QString dataset_id = QString::fromStdString(activeDatasetEntry().id);
   activeDatasetEntry().correspondences.clear();
@@ -4858,8 +4870,212 @@ void AppController::clearCorrespondences() {
   setStatus(QStringLiteral("Correspondences cleared for active dataset"));
 }
 
+void AppController::setAutomaticModelDirectory(const QString& path) {
+  if (worker_running_) return;
+  session_.automatic_model_directory = path.toStdString();
+  emit correspondencesChanged();
+}
+
+void AppController::setAutomaticRansacIterations(int value) {
+  if (worker_running_ || value < 1 || value > 1000000) return;
+  session_.automatic_ransac_iterations = value;
+  emit correspondencesChanged();
+}
+void AppController::setAutomaticPixelThreshold(double value) {
+  if (worker_running_ || !std::isfinite(value) || value <= 0 || value > 1000) return;
+  session_.automatic_pixel_threshold = value;
+  emit correspondencesChanged();
+}
+void AppController::setAutomaticMinInliers(int value) {
+  if (worker_running_ || value < 3 || value > 100000) return;
+  session_.automatic_min_inliers = value;
+  emit correspondencesChanged();
+}
+void AppController::setAutomaticMinFraction(double value) {
+  if (worker_running_ || !std::isfinite(value) || value < 0 || value > 1) return;
+  session_.automatic_min_fraction = value;
+  emit correspondencesChanged();
+}
+
+void AppController::browseAutomaticModelDirectory() {
+  if (worker_running_) return;
+  const QString path = QFileDialog::getExistingDirectory(nullptr, QStringLiteral("Choose model directory"),
+                                                         automaticModelDirectory());
+  if (!path.isEmpty()) setAutomaticModelDirectory(path);
+}
+
+void AppController::computeInitialAlignment() {
+  if (worker_running_) return;
+  if (initial_alignment_method_ == 0) {
+    estimateInitialGuessFromCorrespondences();
+    return;
+  }
+  if (!canComputeInitialAlignment()) return;
+  struct Source {
+    clc::DatasetEntry dataset;
+    std::string cloud_path;
+    std::shared_ptr<glim_cloud_fusion::DensePointCloud> memory_cloud;
+    clc::Mat4d world_from_lidar = clc::Mat4d::identity();
+    bool recording = false;
+    std::vector<uint8_t> image_mask;
+  };
+  std::vector<Source> sources;
+  ensureImageMaskStorage();
+  int skipped = 0;
+  for (int index = 0; index < static_cast<int>(session_.calibration_datasets.size()); ++index) {
+    const auto& ds = session_.calibration_datasets[index];
+    if (!calibrationDatasetHasUsableCloud(index) || ds.image_path.empty()) {
+      ++skipped;
+      continue;
+    }
+    Source source;
+    source.dataset = ds;
+    source.image_mask = image_mask_pixels_by_dataset_[ds.id];
+    if (!ds.recording_id.empty()) {
+      const auto* recording = recordingForDataset(ds);
+      std::string error;
+      if (!recording || !recordingDatasetPose(ds, source.world_from_lidar, error)) {
+        setStatus(QString::fromStdString(error));
+        return;
+      }
+      source.recording = true;
+      source.cloud_path = recording->fused_cloud_path;
+      if (source.cloud_path.empty() || !std::filesystem::exists(source.cloud_path)) {
+        source.cloud_path.clear();
+        auto cached = recording_cloud_cache_.find(recording->id);
+        if (cached != recording_cloud_cache_.end()) source.memory_cloud = cached->second;
+      }
+    } else if (!ds.fused_cloud_path.empty() && std::filesystem::exists(ds.fused_cloud_path))
+      source.cloud_path = ds.fused_cloud_path;
+    else if (fused_cloud_dataset_index_ && *fused_cloud_dataset_index_ == index &&
+             !fused_cloud_.points.empty())
+      source.memory_cloud = std::make_shared<glim_cloud_fusion::DensePointCloud>(fused_cloud_);
+    else if (auto it = calibration_fused_cloud_memory_cache_.find(index);
+             it != calibration_fused_cloud_memory_cache_.end())
+      source.memory_cloud = std::make_shared<glim_cloud_fusion::DensePointCloud>(it->second);
+    sources.push_back(std::move(source));
+  }
+  if (sources.empty()) {
+    setStatus(QStringLiteral("No ready calibration datasets"));
+    return;
+  }
+  clc::AutomaticAlignmentInput input;
+  input.camera = camera::create_camera(session_.camera.model, session_.camera.intrinsics,
+                                       session_.camera.distortion_coeffs);
+  input.options.equirectangular_camera = session_.camera.model == "equirectangular";
+  input.options.iterations = session_.automatic_ransac_iterations;
+  input.options.pixel_threshold = session_.automatic_pixel_threshold;
+  input.options.min_inliers = session_.automatic_min_inliers;
+  input.options.min_fraction = session_.automatic_min_fraction;
+  QString model_path = automaticModelDirectory();
+  if (QDir::isRelativePath(model_path)) model_path = QDir(session_directory_).absoluteFilePath(model_path);
+  QDir models(model_path);
+  input.options.extractor_path = models.filePath(QStringLiteral("aliked.onnx")).toStdString();
+  input.options.matcher_path = models.filePath(QStringLiteral("lightglue.onnx")).toStdString();
+  input.options.manifest_path = models.filePath(QStringLiteral("model_contract.json")).toStdString();
+  worker_cancel_requested_ = false;
+  automatic_alignment_running_ = true;
+  setWorkerRunning(true);
+  setStatus(QStringLiteral("Preparing automatic matching..."));
+  joinWorker();
+  worker_ = std::make_unique<std::thread>(
+      [this, input = std::move(input), sources = std::move(sources), skipped]() mutable {
+        const auto cancelled = [this]() { return worker_cancel_requested_.load(); };
+        clc::AutomaticAlignmentResult result;
+        try {
+          for (const auto& source : sources) {
+            if (cancelled()) {
+              result.cancelled = true;
+              result.message = "cancelled";
+              break;
+            }
+            auto image = cv::imread(source.dataset.image_path, cv::IMREAD_COLOR);
+            if (image.empty()) throw std::runtime_error("cannot load image: " + source.dataset.image_path);
+            if (!source.image_mask.empty() && (source.dataset.image_mask.width != image.cols ||
+                                               source.dataset.image_mask.height != image.rows ||
+                                               source.image_mask.size() != size_t(image.total())))
+              throw std::runtime_error("image mask dimensions do not match dataset");
+            if (source.image_mask.empty() && !source.dataset.image_mask.path.empty())
+              throw std::runtime_error("cannot load image mask: " + source.dataset.image_mask.path);
+            glim_cloud_fusion::DensePointCloud cloud;
+            std::string error;
+            if (source.memory_cloud)
+              cloud = *source.memory_cloud;
+            else if (!source.cloud_path.empty()) {
+              if (!clc::load_fused_dense_pcd(source.cloud_path, cloud, error))
+                throw std::runtime_error(error);
+            } else if (source.dataset.pcd_paths.size() == 1) {
+              clc::PointXYZITCloud scan;
+              if (!clc::load_pcd_xyzit(source.dataset.pcd_paths.front(), scan, error, false))
+                throw std::runtime_error(error);
+              for (const auto& point : scan.scan.points)
+                cloud.points.emplace_back(point.x(), point.y(), point.z());
+              cloud.intensities = scan.scan.intensities;
+              clc::equalize_dense_cloud_intensities(cloud);
+            } else
+              throw std::runtime_error("fused cloud missing for dataset: " + source.dataset.id);
+            if (source.recording) clc::transform_dense_cloud_from_world(cloud, source.world_from_lidar);
+            input.datasets.push_back(
+                {source.dataset.id, image, clc::dense_cloud_to_nid_frame(cloud), source.image_mask});
+          }
+          if (!result.cancelled)
+            result = clc::compute_automatic_initial_guess(
+                input,
+                [this](const std::string& phase) {
+                  QMetaObject::invokeMethod(
+                      this,
+                      [this, phase]() {
+                        if (worker_running_) setStatus(QString::fromStdString(phase));
+                      },
+                      Qt::QueuedConnection);
+                },
+                cancelled);
+        } catch (const std::exception& e) {
+          result.message = e.what();
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, result, skipped]() {
+              if (worker_cancel_requested_.load() || result.cancelled) {
+                setWorkerRunning(false);
+                applySessionToViewer();
+                setStatus(QStringLiteral("Automatic matching cancelled"));
+                return;
+              }
+              if (!result.ok) {
+                setWorkerRunning(false);
+                setStatus(QString::fromStdString(result.message));
+                return;
+              }
+              std::string apply_error;
+              if (!clc::apply_automatic_alignment_result(session_, result, apply_error)) {
+                setWorkerRunning(false);
+                setStatus(QString::fromStdString(apply_error));
+                return;
+              }
+              setWorkerRunning(false);
+              emit correspondencesChanged();
+              emit calibrationDatasetsChanged();
+              applySessionToViewer();
+              refreshViewerAnnotationState();
+              reprojectViewerCameraRgb();
+              QStringList counts;
+              for (const auto& ds : result.datasets)
+                counts << QStringLiteral("%1: %2/%3")
+                              .arg(QString::fromStdString(ds.id))
+                              .arg(ds.inlier_count)
+                              .arg(ds.candidate_count);
+              setStatus(QStringLiteral("Automatic alignment: %1; skipped %2")
+                            .arg(counts.join(QStringLiteral(", ")))
+                            .arg(skipped));
+            },
+            Qt::QueuedConnection);
+      });
+}
+
 /// AppController::estimateInitialGuessFromCorrespondences implementation.
 void AppController::estimateInitialGuessFromCorrespondences() {
+  if (worker_running_) return;
   if (session_.camera.intrinsics.empty()) {
     setStatus(QStringLiteral(
         "Load camera intrinsics before estimating initial guess"));
@@ -4900,6 +5116,7 @@ void AppController::estimateInitialGuessFromCorrespondences() {
 
 /// React to Viewer Pose Changed.
 void AppController::onViewerPoseChanged() {
+  if (worker_running_) return;
   auto *item = qobject_cast<psiviz::PointCloudItem *>(viewer_);
   if (!item) {
     return;
