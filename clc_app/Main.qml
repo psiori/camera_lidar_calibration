@@ -117,6 +117,7 @@ ApplicationWindow {
 
         RowLayout {
             Layout.fillWidth: true
+            enabled: !controller.automaticAlignmentRunning
             spacing: 4
             Repeater {
                 model: ["Datasets", "Initial alignment", "Calibrate"]
@@ -148,6 +149,7 @@ ApplicationWindow {
         }
 
         Flickable {
+            enabled: !controller.automaticAlignmentRunning
             Layout.fillWidth: true
             Layout.preferredHeight: calibrationDatasetRow.implicitHeight
             contentWidth: calibrationDatasetRow.implicitWidth
@@ -248,6 +250,7 @@ ApplicationWindow {
         }
 
         RowLayout {
+            enabled: !controller.automaticAlignmentRunning
             Layout.fillWidth: true
             visible: controller.mainWorkTab === 0 || controller.inspectionMode
             spacing: 6
@@ -282,6 +285,7 @@ ApplicationWindow {
         }
 
         SplitView {
+            enabled: !controller.automaticAlignmentRunning
             Layout.fillWidth: true
             Layout.fillHeight: true
             orientation: Qt.Horizontal
@@ -645,22 +649,83 @@ ApplicationWindow {
                         Label {
                             wrapMode: Text.WordWrap
                             Layout.fillWidth: true
-                            text: "Shift+click a 3D point and/or click the image (either order). Select a row to re-pick one side."
+                            text: controller.initialAlignmentMethod === 0
+                                ? "Shift+click a 3D point and/or click the image (either order). Select a row to re-pick one side."
+                                : "Find matches automatically across ready calibration datasets."
                         }
-                        ComboBox {
+                        ColumnLayout {
                             Layout.fillWidth: true
-                            model: ["Manual correspondences"]
-                            currentIndex: controller.initialAlignmentMethod
-                            onActivated: controller.setInitialAlignmentMethod(currentIndex)
+                            enabled: !controller.busyWorking
+                            Button {
+                                Layout.fillWidth: true
+                                text: "Manual"
+                                checkable: true
+                                checked: controller.initialAlignmentMethod === 0
+                                onClicked: controller.setInitialAlignmentMethod(0)
+                            }
+                            Button {
+                                Layout.fillWidth: true
+                                text: "Automatic (ALIKED + LightGlue)"
+                                checkable: true
+                                checked: controller.initialAlignmentMethod === 1
+                                onClicked: controller.setInitialAlignmentMethod(1)
+                            }
+                        }
+                        RowLayout {
+                            visible: controller.initialAlignmentMethod === 1
+                            Layout.fillWidth: true
+                            TextField {
+                                Layout.fillWidth: true
+                                placeholderText: "Model directory"
+                                text: controller.automaticModelDirectory
+                                enabled: !controller.busyWorking
+                                onEditingFinished: controller.automaticModelDirectory = text
+                            }
+                            Button { text: "Browse…"; enabled: !controller.busyWorking; onClicked: controller.browseAutomaticModelDirectory() }
+                        }
+                        CheckBox {
+                            visible: controller.initialAlignmentMethod === 1
+                            text: "LiDAR mounted upside down"
+                            checked: controller.lidarMountedUpsideDown
+                            enabled: !controller.busyWorking
+                            onClicked: controller.lidarMountedUpsideDown = checked
+                            ToolTip.visible: hovered
+                            ToolTip.text: "Rotate the LiDAR matching views by 180° around their viewing direction."
+                            ToolTip.delay: root.tooltipDelayMs
+                        }
+                        Expansion {
+                            title: "Automatic alignment settings"
+                            expanded: false
+                            visible: controller.initialAlignmentMethod === 1
+                            Layout.fillWidth: true
+                            RowLayout {
+                                Label { text: "RANSAC iterations" }
+                                TextField { text: String(controller.automaticRansacIterations); onEditingFinished: controller.automaticRansacIterations = parseInt(text) }
+                            }
+                            RowLayout {
+                                Label { text: "Pixel threshold" }
+                                TextField { text: String(controller.automaticPixelThreshold); onEditingFinished: controller.automaticPixelThreshold = parseFloat(text) }
+                            }
+                            RowLayout {
+                                Label { text: "Minimum inliers" }
+                                TextField { text: String(controller.automaticMinInliers); onEditingFinished: controller.automaticMinInliers = parseInt(text) }
+                            }
+                            RowLayout {
+                                Label { text: "Minimum inlier fraction" }
+                                TextField { text: String(controller.automaticMinFraction); onEditingFinished: controller.automaticMinFraction = parseFloat(text) }
+                            }
                         }
                         Button {
-                            text: "Compute initial alignment"
+                            text: controller.initialAlignmentMethod === 1
+                                  ? "Run automatic alignment" : "Compute manual alignment"
                             enabled: controller.canComputeInitialAlignment && !controller.busyWorking
-                            onClicked: controller.estimateInitialGuessFromCorrespondences()
+                            onClicked: controller.computeInitialAlignment()
                             ToolTip.visible: hovered
                             ToolTip.text: controller.initialAlignmentBlockReason.length > 0
                                 ? controller.initialAlignmentBlockReason
-                                : "Estimate shared T_camera_lidar from all correspondence pairs (≥3 total across datasets)."
+                                : (controller.initialAlignmentMethod === 0
+                                   ? "Estimate the shared transform from all correspondence pairs."
+                                   : "Find matches and estimate a shared transform across ready datasets.")
                             ToolTip.delay: root.tooltipDelayMs
                         }
                         Label {
@@ -671,6 +736,7 @@ ApplicationWindow {
                         }
                         Button {
                             text: "Clear active dataset pairs"
+                            enabled: !controller.busyWorking
                             onClicked: controller.clearCorrespondences()
                         }
                         ListView {

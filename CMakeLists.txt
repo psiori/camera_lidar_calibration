@@ -7,6 +7,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+option(BUILD_CLC_AUTO_INITIAL_ALIGNMENT "Build automatic initial alignment" OFF)
+
 option(BUILD_CLC_APP "Build Qt QML application" ON)
 option(BUILD_CLC_FUSION_CLI "Build clc_fusion command-line fusion tool" ON)
 option(BUILD_WITH_MARCH_NATIVE "Enable -march=native" OFF)

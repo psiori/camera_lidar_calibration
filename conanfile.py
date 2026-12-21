@@ -45,11 +45,13 @@ class CameraLidarCalibrationConan(ConanFile):
     settings = "os", "compiler", "build_type", "arch"
     options = {
         "build_clc_app": [True, False],
+        "build_auto_initial_alignment": [True, False],
         "build_with_march_native": [True, False],
         "clc_dev_build": [True, False],
     }
     default_options = {
         "build_clc_app": True,
+        "build_auto_initial_alignment": False,
         "build_with_march_native": True,
         "clc_dev_build": False,
     }
@@ -64,6 +66,9 @@ class CameraLidarCalibrationConan(ConanFile):
         self.options["vlcal_align"].build_with_viewer = False
 
     def requirements(self):
+        if self.options.build_auto_initial_alignment:
+            self.requires("opengv/cci.20200806")
+            self.requires("openssl/3.6.0")
         self.requires("vlcal_align/0.1.1")
         self.requires("glim/1.2.9")
         self.requires("gtsam/4.3a1")
@@ -82,6 +87,7 @@ class CameraLidarCalibrationConan(ConanFile):
     def generate(self):
         tc = CMakeToolchain(self)
         tc.variables["BUILD_CLC_APP"] = self.options.build_clc_app
+        tc.variables["BUILD_CLC_AUTO_INITIAL_ALIGNMENT"] = self.options.build_auto_initial_alignment
         tc.variables["BUILD_WITH_MARCH_NATIVE"] = self.options.build_with_march_native
         tc.variables["CLC_DEV_BUILD"] = self.options.clc_dev_build
         apply_macos_toolchain(tc)

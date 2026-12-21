@@ -187,6 +187,13 @@ class AppController : public QObject {
   Q_PROPERTY(QString initialAlignmentBlockReason READ initialAlignmentBlockReason NOTIFY correspondencesChanged)
   Q_PROPERTY(bool manualInitialGuessSupportsMultiDataset READ manualInitialGuessSupportsMultiDataset CONSTANT)
   /// 0 = manual correspondences, 1 = feature match stub.
+  Q_PROPERTY(bool lidarMountedUpsideDown READ lidarMountedUpsideDown WRITE setLidarMountedUpsideDown NOTIFY correspondencesChanged)
+  Q_PROPERTY(QString automaticModelDirectory READ automaticModelDirectory WRITE setAutomaticModelDirectory NOTIFY correspondencesChanged)
+  Q_PROPERTY(int automaticRansacIterations READ automaticRansacIterations WRITE setAutomaticRansacIterations NOTIFY correspondencesChanged)
+  Q_PROPERTY(double automaticPixelThreshold READ automaticPixelThreshold WRITE setAutomaticPixelThreshold NOTIFY correspondencesChanged)
+  Q_PROPERTY(int automaticMinInliers READ automaticMinInliers WRITE setAutomaticMinInliers NOTIFY correspondencesChanged)
+  Q_PROPERTY(double automaticMinFraction READ automaticMinFraction WRITE setAutomaticMinFraction NOTIFY correspondencesChanged)
+  Q_PROPERTY(bool automaticAlignmentRunning READ automaticAlignmentRunning NOTIFY busyWorkingChanged)
   Q_PROPERTY(int initialAlignmentMethod READ initialAlignmentMethod WRITE setInitialAlignmentMethod
                  NOTIFY initialAlignmentMethodChanged)
   /// False while a worker thread holds the pipeline (disables picking).
@@ -201,6 +208,7 @@ public:
   // --- Status and session paths (bound from Main.qml) ---
   QString statusMessage() const { return status_message_; }
   bool busyWorking() const { return worker_running_; }
+  bool automaticAlignmentRunning() const { return automatic_alignment_running_; }
   int pointCount() const { return point_count_; }
   double scanDuration() const;
   int timeOrigin() const;
@@ -288,6 +296,18 @@ public:
   bool canComputeInitialAlignment() const;
   bool manualInitialGuessSupportsMultiDataset() const;
   int initialAlignmentMethod() const { return initial_alignment_method_; }
+  QString automaticModelDirectory() const { return QString::fromStdString(session_.automatic_model_directory); }
+  void setAutomaticModelDirectory(const QString& path);
+  bool lidarMountedUpsideDown() const { return session_.lidar_mounted_upside_down; }
+  void setLidarMountedUpsideDown(bool value);
+  int automaticRansacIterations() const { return session_.automatic_ransac_iterations; }
+  double automaticPixelThreshold() const { return session_.automatic_pixel_threshold; }
+  int automaticMinInliers() const { return session_.automatic_min_inliers; }
+  double automaticMinFraction() const { return session_.automatic_min_fraction; }
+  void setAutomaticRansacIterations(int value);
+  void setAutomaticPixelThreshold(double value);
+  void setAutomaticMinInliers(int value);
+  void setAutomaticMinFraction(double value);
   bool pickingAllowed() const {
     if (worker_running_) return false;
     if (session_.camera.intrinsics.size() != 4) return false;
@@ -411,6 +431,8 @@ public:
   Q_INVOKABLE void cancelWorker();
   /// PnP initial T_camera_lidar from correspondenceTable and gizmo pose.
   Q_INVOKABLE void estimateInitialGuessFromCorrespondences();
+  Q_INVOKABLE void computeInitialAlignment();
+  Q_INVOKABLE void browseAutomaticModelDirectory();
   Q_INVOKABLE void clearCorrespondences();
   Q_INVOKABLE void pickImageCorrespondence(double u, double v);
   Q_INVOKABLE QString exportInspectionColoredPcd();
@@ -621,6 +643,7 @@ private:
   std::optional<clc::Vec3d> pending_correspondence_3d_;   /// Lidar pick waiting for image click.
   std::optional<std::pair<double, double>> pending_correspondence_2d_;  /// Image click waiting for 3D.
   QImage camera_preview_;                                 /// Thumbnail of active dataset image.
+  bool automatic_alignment_running_{false};
   std::atomic<bool> worker_running_{false};                 /// Fusion or alignment thread active.
   std::atomic<bool> worker_cancel_requested_{false};
   std::unique_ptr<std::thread> worker_;

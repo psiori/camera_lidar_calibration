@@ -88,6 +88,12 @@ struct SessionData {
   /// False while `T_camera_lidar` is still the default placeholder (no initial alignment or NID yet).
   bool extrinsic_available = false;
   std::string intrinsics_path;
+  std::string automatic_model_directory;
+  bool lidar_mounted_upside_down = false;
+  int automatic_ransac_iterations = 20000;
+  double automatic_pixel_threshold = 5.0;
+  int automatic_min_inliers = 12;
+  double automatic_min_fraction = 0.1;
   int reference_scan_width = 0;
   int reference_scan_height = 0;
   GlobalMaskMeta global_mask;
