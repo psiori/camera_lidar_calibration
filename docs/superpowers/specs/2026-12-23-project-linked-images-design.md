@@ -6,10 +6,10 @@ Show the images from all datasets linked to the active recording on its shared p
 
 ## Scope and behavior
 
-- For an active linked calibration dataset with a fused recording cloud, use every dataset in that recording. Continue to show only the active image in the image preview, and keep the active camera gizmo and correspondence workflow.
+- For an active linked calibration dataset with a fused recording cloud, use every dataset in that recording. Continue to show only the active image in the image preview and keep the current correspondence workflow.
 - Give images a stable, arbitrary rank based on their order in the recording's dataset list. For each point, use the color from the first ranked image that contains its projection. Parallel execution must not change this choice. Dataset selection must not change the rank.
 - Keep the existing behavior for points outside every image: their camera color is black. The blend slider continues to mix the LiDAR color with the combined camera colors.
-- Draw all linked image frustums at their recording poses. Make the active frustum distinguishable, and keep its existing gizmo interactive. Other frustums are display only. Reuse the current pinhole approximation, including for other camera models.
+- Draw all linked image frustums at their recording poses. Make the active frustum distinguishable. Frustums are display only. Reuse the current pinhole approximation, including for other camera models.
 - Standalone and inspection datasets retain their existing behavior. Before the shared fused cloud and poses are available, retain the current preview behavior.
 - Use the existing projection visibility rules. Checking whether another surface hides a point is outside this change, as are editable image priorities and color averaging.
 
@@ -25,9 +25,9 @@ Prepare each image and its camera transform once per update. Each transform comb
 
 If the images exceed the cache budget, process them in rank-ordered batches and preserve each point's assigned/unassigned state between batches. This keeps the same result without loading all images at once.
 
-Recompute combined colors when the cloud, linked image set, image poses, camera parameters, or calibration transform changes. Changing the selected linked dataset alone must not change ranks or combined colors. Keep the interface responsive during expensive projection and ensure an older result cannot replace a newer one. Avoid retaining one full color buffer per image. Keep the existing active image preview and active camera manipulation connected to the selected dataset.
+Recompute combined colors when the cloud, linked image set, image poses, camera parameters, or calibration transform changes. Changing the selected linked dataset alone must not change ranks or combined colors. Keep the interface responsive during expensive projection and ensure an older result cannot replace a newer one. Avoid retaining one full color buffer per image. Keep the existing active image preview connected to the selected dataset.
 
-Extend the existing frustum overlay to accept multiple posed frustums. Compute each camera pose in the shared cloud frame from the same recording pose and calibration used for projection. Use the existing frustum shape and dimensions; differentiate the active frustum without adding another interactive gizmo or drawing it twice. Clear linked frustums when leaving the recording.
+Extend the existing frustum overlay to accept multiple posed frustums. Compute each camera pose in the shared cloud frame from the same recording pose and calibration used for projection. Use the existing frustum shape and dimensions; differentiate the active frustum without drawing it twice. Clear linked frustums when leaving the recording.
 
 Keep fused PCD export consistent with the displayed combined camera colors. If projection is still running, export must wait for the current result or ask the user to retry; it must not silently save stale colors. Keep the existing exported coordinate frame.
 
