@@ -4,6 +4,8 @@
 #include <QMetaObject>
 #include <QPointF>
 #include <QVariantMap>
+#include <QSet>
+#include <QtEndian>
 
 #include <algorithm>
 #include <cmath>
@@ -53,6 +55,11 @@ namespace {
 QString defaultAutomaticModelDirectory() {
   return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation))
       .filePath(QStringLiteral("camera_lidar_calibration/models/bukuroo-1c577ac"));
+}
+
+QImage loadCameraPreview(const QString& path) {
+  if (path.isEmpty()) return {};
+  return QImage(path).convertToFormat(QImage::Format_RGB888);
 }
 
 /// Parse a QPointF from QVariant (point type or {x,y} map).
@@ -257,6 +264,178 @@ void logAlignmentOptimizationInput(const clc::AlignmentInput &input,
 
 } // namespace
 
+bool AppController::LinkedImageFile::operator==(const LinkedImageFile& other) const {
+  return path == other.path && modified == other.modified && metadata_changed == other.metadata_changed &&
+         size == other.size && readable == other.readable;
+}
+
+struct AppController::LinkedProjectionCache {
+  struct Request {
+    QVector<float> positions;
+    clc::CameraIntrinsics intrinsics;
+    clc::Mat4d camera_from_lidar;
+    clc::RecordingEntry recording;
+    std::vector<clc::DatasetEntry> datasets;
+    std::vector<LinkedImageFile> files;
+    std::uint64_t image_revision;
+  };
+
+  struct Result {
+    QVector<float> rgb;
+    std::vector<std::uint8_t> assigned;
+    QStringList errors;
+  };
+
+  Result project(const Request& request, const std::atomic<bool>& cancelled);
+
+  std::uint64_t image_revision = 0;
+  std::vector<LinkedImageFile> files;
+  std::vector<cv::Mat> images;
+};
+
+AppController::LinkedProjectionCache::Result AppController::LinkedProjectionCache::project(
+    const Request& request, const std::atomic<bool>& cancelled) {
+  constexpr std::size_t image_budget = 128 * 1024 * 1024;
+  constexpr std::size_t point_chunk = 65536;
+
+  Result result;
+  struct Source {
+    QString id;
+    clc::Mat4d camera_from_cloud;
+  };
+  std::vector<Source> sources;
+  std::vector<LinkedImageFile> requested_files;
+  for (std::size_t i = 0; i < request.datasets.size(); ++i) {
+    if (cancelled.load()) return {};
+    const auto& dataset = request.datasets[i];
+    const QString id = QString::fromStdString(dataset.id);
+    clc::Mat4d world_from_lidar;
+    std::string error;
+    if (!AppController::recordingDatasetPose(dataset, request.recording, world_from_lidar, error)) {
+      result.errors << QStringLiteral("%1: %2").arg(id, QString::fromStdString(error));
+      continue;
+    }
+    requested_files.push_back(request.files[i]);
+    sources.push_back({id, clc::multiply(request.camera_from_lidar, clc::inverseRigid(world_from_lidar))});
+  }
+
+  const bool reuse = image_revision == request.image_revision && files == requested_files &&
+                     images.size() == requested_files.size();
+  if (!reuse) {
+    files.clear();
+    images.clear();
+    image_revision = request.image_revision;
+  }
+
+  std::vector<float> rgb(request.positions.size(), 0.f);
+  const std::size_t point_count = request.positions.size() / 3;
+  result.assigned.resize(point_count, 0);
+  const auto camera = request.intrinsics.intrinsics.empty() ? nullptr :
+      camera::create_camera(request.intrinsics.model, request.intrinsics.intrinsics,
+                            request.intrinsics.distortion_coeffs);
+  if (!camera || sources.empty()) {
+    if (!camera) result.errors << QStringLiteral("Camera intrinsics are unavailable");
+    result.rgb = QVector<float>(rgb.cbegin(), rgb.cend());
+    return result;
+  }
+
+  std::vector<clc::Vec3d> points;
+  points.reserve(point_count);
+  for (std::size_t i = 0; i < point_count; ++i) {
+    if (i % point_chunk == 0 && cancelled.load()) return {};
+    points.push_back({request.positions[i * 3], request.positions[i * 3 + 1], request.positions[i * 3 + 2]});
+  }
+
+  std::vector<clc::PreparedProjectionImage> batch;
+  const auto project_batch = [&] {
+    if (batch.empty()) return;
+    for (std::size_t first = 0; first < points.size() && !cancelled.load(); first += point_chunk) {
+      clc::projectRankedCameraRgb(points, first, std::min(first + point_chunk, points.size()), batch, rgb, result.assigned);
+    }
+    batch.clear();
+  };
+
+  if (reuse) {
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+      if (cancelled.load()) return {};
+      batch.emplace_back(camera, images[i], sources[i].camera_from_cloud);
+    }
+    project_batch();
+  } else {
+    // Keep a decoded cache only when the group fits in one batch. Otherwise each
+    // batch releases its images before the next batch is decoded.
+    std::vector<cv::Mat> cache_candidates;
+    bool cacheable = true;
+    std::size_t batch_bytes = 0;
+    const auto flush = [&] {
+      cacheable = false;
+      cache_candidates.clear();
+      project_batch();
+      batch_bytes = 0;
+    };
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+      if (cancelled.load()) return {};
+      const auto& file = requested_files[i];
+      cv::Mat image;
+      std::uint64_t png_bytes = 0;
+      {
+        QFile input(file.path);
+        QByteArray encoded;
+        // OpenCV takes an int-sized encoded buffer. Read only the size captured
+        // by the request, even if the file grows after it is opened.
+        if (file.size > 0 && file.size <= std::numeric_limits<int>::max() &&
+            input.open(QIODevice::ReadOnly) && input.size() == file.size) {
+          encoded = input.read(file.size);
+          if (encoded.size() != file.size || !input.read(1).isEmpty() ||
+              input.error() != QFileDevice::NoError || input.size() != file.size) {
+            encoded.clear();
+          }
+        }
+        if (encoded.size() >= 33 && encoded.startsWith("\x89PNG\r\n\x1a\n") &&
+            qFromBigEndian<quint32>(encoded.constData() + 8) == 13 &&
+            std::memcmp(encoded.constData() + 12, "IHDR", 4) == 0) {
+          const auto width = qFromBigEndian<quint32>(encoded.constData() + 16);
+          const auto height = qFromBigEndian<quint32>(encoded.constData() + 20);
+          if (width <= std::numeric_limits<int>::max() && height <= std::numeric_limits<int>::max()) {
+            png_bytes = static_cast<std::uint64_t>(width) * height * 3;
+          }
+        }
+        // PNG's IHDR dimensions describe the same immutable bytes we decode below.
+        // Decode other formats alone so an unexpected size cannot overflow a batch.
+        if (!batch.empty() && (!png_bytes || png_bytes > image_budget - batch_bytes)) flush();
+        if (cancelled.load()) return {};
+        if (!encoded.isEmpty()) {
+          try {
+            const cv::Mat bytes(1, static_cast<int>(encoded.size()), CV_8U, const_cast<char*>(encoded.constData()));
+            image = cv::imdecode(bytes, cv::IMREAD_COLOR);
+          } catch (const cv::Exception&) {
+            // A bad image must not prevent other datasets from contributing.
+          }
+        }
+      }
+      if (image.empty()) {
+        result.errors << QStringLiteral("%1: cannot read image %2").arg(sources[i].id, file.path);
+        continue;
+      }
+      const std::size_t bytes = image.step[0] * image.rows;
+      if (bytes > image_budget - batch_bytes) flush();
+      if (cancelled.load()) return {};
+      batch.emplace_back(camera, image, sources[i].camera_from_cloud);
+      batch_bytes += bytes;
+      if (cacheable) cache_candidates.push_back(image);
+      if ((!png_bytes && sources.size() > 1) || bytes > image_budget) flush();
+    }
+    project_batch();
+    if (cacheable && !cancelled.load() && cache_candidates.size() == sources.size()) {
+      files = std::move(requested_files);
+      images = std::move(cache_candidates);
+    }
+  }
+
+  if (!cancelled.load()) result.rgb = QVector<float>(rgb.cbegin(), rgb.cend());
+  return result;
+}
+
 // --- AppController (QML-facing session, fusion, calibration, viewer) ---
 
 AppController::AppController(QObject *parent) : QObject(parent) {
@@ -272,11 +451,23 @@ AppController::AppController(QObject *parent) : QObject(parent) {
   range_colormap_debounce_.setInterval(50);
   connect(&range_colormap_debounce_, &QTimer::timeout, this,
           &AppController::onRangeColormapDebounce);
+  linked_projection_debounce_.setSingleShot(true);
+  linked_projection_debounce_.setInterval(50);
+  connect(&linked_projection_debounce_, &QTimer::timeout, this,
+          &AppController::startLinkedProjection);
+  connect(&linked_image_watcher_, &QFileSystemWatcher::fileChanged, this, [this](const QString& path) {
+    if (usesLinkedProjection()) refreshLinkedImageFiles(path);
+  });
+  connect(&linked_image_watcher_, &QFileSystemWatcher::directoryChanged, this, [this] {
+    if (!usesLinkedProjection() || !refreshLinkedImageFiles()) updateLinkedImageWatches();
+  });
   connect(this, &AppController::correspondencesChanged, this,
           &AppController::syncCorrespondenceMarkers);
 }
 
 AppController::~AppController() {
+  linked_projection_cancelled_ = true;
+  if (linked_projection_worker_.joinable()) linked_projection_worker_.join();
   worker_cancel_requested_ = true;
   joinWorker();
 }
@@ -605,6 +796,12 @@ void AppController::setImagePath(const QString &path) {
   if (main_work_tab_ == 3) {
     loadActiveDatasetCloudToViewer();
   } else if (!viewer_positions_.isEmpty()) {
+    if (usesLinkedProjection()) {
+      std::string error;
+      viewer_recording_pose_valid_ = recordingDatasetPose(dataset, viewer_world_from_lidar_, error);
+      if (!viewer_recording_pose_valid_) viewer_world_from_lidar_ = clc::Mat4d::identity();
+      applySessionToViewer();
+    }
     reprojectViewerCameraRgb();
   }
   emit sessionPathsChanged();
@@ -704,16 +901,14 @@ void AppController::setActiveCalibrationDatasetIndex(int index) {
   if (same_recording) {
     clc::Mat4d pose;
     std::string error;
-    if (recordingDatasetPose(next, pose, error)) {
-      viewer_world_from_lidar_ = pose;
-      fused_cloud_dataset_index_ = clamped;
-      invalidateProjectionImageCache();
-      refreshCameraPreview();
-      applySessionToViewer();
-      reprojectViewerCameraRgb();
-    } else {
-      setStatus(QString::fromStdString(error));
-      refreshActiveDatasetVisuals();
+    viewer_recording_pose_valid_ = recordingDatasetPose(next, pose, error);
+    viewer_world_from_lidar_ = viewer_recording_pose_valid_ ? pose : clc::Mat4d::identity();
+    fused_cloud_dataset_index_ = clamped;
+    invalidateProjectionImageCache();
+    refreshCameraPreview();
+    applySessionToViewer();
+    if (!viewer_recording_pose_valid_) {
+      setStatus(QStringLiteral("%1: %2").arg(QString::fromStdString(next.id), QString::fromStdString(error)));
     }
   } else {
     refreshActiveDatasetVisuals();
@@ -845,6 +1040,7 @@ bool AppController::canPickCorrespondences() const {
     return false;
   }
   const auto& dataset = session_.calibration_datasets[static_cast<std::size_t>(active_calibration_dataset_index_)];
+  if (usesLinkedProjection() && !viewer_recording_pose_valid_) return false;
   if (!dataset.recording_id.empty() && !calibrationDatasetHasUsableCloud(active_calibration_dataset_index_)) return false;
   return clc::dataset_pickable(dataset);
 }
@@ -1731,18 +1927,8 @@ void AppController::deleteCorrespondenceRow(int global_row) {
 
 /// Recompute and push Camera Preview to the UI or viewer.
 void AppController::refreshCameraPreview() {
-  const QString path = imagePath();
-  if (path.isEmpty()) {
-    camera_preview_ = {};
-    emit cameraPreviewChanged();
-    return;
-  }
-  QImage img(path);
-  if (img.isNull()) {
-    camera_preview_ = {};
-  } else {
-    camera_preview_ = img.convertToFormat(QImage::Format_RGB888);
-  }
+  pending_linked_preview_path_.clear();
+  camera_preview_ = loadCameraPreview(imagePath());
   emit cameraPreviewChanged();
 }
 
@@ -2397,7 +2583,7 @@ void AppController::clearFusedCloudCache() {
   fused_cloud_ = {};
   fused_cloud_dataset_index_.reset();
   fused_cloud_is_inspection_ = false;
-  viewer_recording_id_.clear();
+  if (!viewer_recording_id_.empty()) clearViewerPointCloud();
 }
 
 /// AppController::clearCalibrationFusedCloudMemoryCache implementation.
@@ -2484,11 +2670,13 @@ bool AppController::ensureProjectionImageForActiveDataset() {
 
 /// Remove loaded point cloud buffers from the shared 3D viewer.
 void AppController::clearViewerPointCloud() {
+  cancelLinkedProjection();
   viewer_positions_.clear();
   viewer_scalars_.clear();
   viewer_rgb_.clear();
   viewer_recording_id_.clear();
   viewer_world_from_lidar_ = clc::Mat4d::identity();
+  viewer_recording_pose_valid_ = false;
   viewer_color_points_valid_ = false;
   setPointCount(0);
   if (auto *item = qobject_cast<psiviz::PointCloudItem *>(viewer_)) {
@@ -2689,10 +2877,17 @@ void AppController::syncColorModelFromSession() {
 
 /// AppController::reprojectViewerCameraRgb implementation.
 void AppController::reprojectViewerCameraRgb(bool geometry_changed) {
-  auto *item = qobject_cast<psiviz::PointCloudItem *>(viewer_);
-  if (!item || viewer_positions_.isEmpty()) {
+  if (viewer_positions_.isEmpty()) {
+    cancelLinkedProjection();
     return;
   }
+  if (usesLinkedProjection()) {
+    queueLinkedProjection();
+    if (geometry_changed) uploadViewerCloudBuffers(true);
+    return;
+  }
+  cancelLinkedProjection();
+  if (!qobject_cast<psiviz::PointCloudItem *>(viewer_)) return;
   syncColorModelFromSession();
   if (!color_model_.ready()) {
     viewer_rgb_.fill(0.f, viewer_positions_.size());
@@ -2705,6 +2900,12 @@ void AppController::reprojectViewerCameraRgb(bool geometry_changed) {
       std::memcpy(viewer_rgb_.data(), rgb.data(), rgb.size() * sizeof(float));
     }
   }
+  uploadViewerCloudBuffers(geometry_changed);
+}
+
+void AppController::uploadViewerCloudBuffers(bool geometry_changed) {
+  auto* item = qobject_cast<psiviz::PointCloudItem*>(viewer_);
+  if (!item) return;
   item->setScalarMin(viewer_colormap_min_);
   item->setScalarMax(viewer_colormap_max_);
   const int point_count = viewer_positions_.size() / 3;
@@ -2717,6 +2918,153 @@ void AppController::reprojectViewerCameraRgb(bool geometry_changed) {
     item->setPointCloudData(viewer_positions_, viewer_scalars_, viewer_rgb_);
   }
   syncCorrespondenceMarkers();
+}
+
+bool AppController::usesLinkedProjection() const {
+  return main_work_tab_ != 3 && !viewer_recording_id_.empty() &&
+         !session_.calibration_datasets.empty() && activeDatasetEntry().recording_id == viewer_recording_id_;
+}
+
+bool AppController::refreshLinkedImageFiles(const QString& changed_path) {
+  std::vector<LinkedImageFile> files;
+  for (const auto& dataset : session_.calibration_datasets) {
+    if (dataset.recording_id != viewer_recording_id_) continue;
+    const QFileInfo file(QString::fromStdString(dataset.image_path));
+    files.push_back({file.absoluteFilePath(), file.lastModified(),
+                     file.fileTime(QFileDevice::FileMetadataChangeTime), file.size(), file.isReadable()});
+  }
+  if (changed_path.isEmpty() && files == linked_image_files_) return false;
+
+  const QString active_path = QFileInfo(imagePath()).absoluteFilePath();
+  const auto is_active_file = [&](const LinkedImageFile& file) { return file.path == active_path; };
+  const auto previous = std::find_if(linked_image_files_.begin(), linked_image_files_.end(), is_active_file);
+  const auto current = std::find_if(files.begin(), files.end(), is_active_file);
+  const bool active_image_changed = (!active_path.isEmpty() && active_path == changed_path) ||
+      (previous != linked_image_files_.end() && current != files.end() && !(*previous == *current));
+
+  linked_image_files_ = std::move(files);
+  ++linked_image_revision_;
+  updateLinkedImageWatches();
+  if (active_image_changed) pending_linked_preview_path_ = active_path;
+  scheduleLinkedProjection();
+  return true;
+}
+
+void AppController::updateLinkedImageWatches() {
+  QSet<QString> desired;
+  for (const auto& file : linked_image_files_) {
+    const QFileInfo info(file.path);
+    if (info.isFile()) desired.insert(file.path);
+    if (file.path.isEmpty()) continue;
+    QDir directory = info.absoluteDir();
+    while (!directory.exists() && !directory.isRoot()) directory = QFileInfo(directory.absolutePath()).dir();
+    desired.insert(directory.absolutePath());
+  }
+  const auto current = linked_image_watcher_.files() + linked_image_watcher_.directories();
+  QStringList remove;
+  for (const auto& path : current) {
+    if (!desired.remove(path)) remove << path;
+  }
+  if (!remove.empty()) linked_image_watcher_.removePaths(remove);
+  if (!desired.empty()) linked_image_watcher_.addPaths(desired.values());
+}
+
+void AppController::queueLinkedProjection() {
+  if (!refreshLinkedImageFiles()) scheduleLinkedProjection();
+}
+
+void AppController::scheduleLinkedProjection() {
+  ++linked_projection_generation_;
+  linked_projection_pending_ = true;
+  linked_projection_cancelled_ = true;
+  linked_projection_debounce_.start();
+}
+
+void AppController::cancelLinkedProjection() {
+  ++linked_projection_generation_;
+  linked_projection_pending_ = false;
+  pending_linked_preview_path_.clear();
+  linked_projection_debounce_.stop();
+  linked_projection_cancelled_ = true;
+  if (!linked_projection_worker_.joinable()) linked_projection_cache_.reset();
+  if (!linked_image_files_.empty()) {
+    linked_image_files_.clear();
+    ++linked_image_revision_;
+    updateLinkedImageWatches();
+  }
+}
+
+void AppController::startLinkedProjection() {
+  if (linked_projection_worker_.joinable() || !linked_projection_pending_) return;
+  const auto* recording = recordingForDataset(activeDatasetEntry());
+  if (!usesLinkedProjection() || !recording || viewer_positions_.isEmpty()) {
+    cancelLinkedProjection();
+    return;
+  }
+
+  if (refreshLinkedImageFiles()) return;
+  LinkedProjectionCache::Request request{viewer_positions_, session_.camera, session_.T_camera_lidar,
+                                         *recording, {}, linked_image_files_, linked_image_revision_};
+  for (const auto& dataset : session_.calibration_datasets) {
+    if (dataset.recording_id != recording->id) continue;
+    // The association only needs the selected image and scan indices. The scan
+    // paths and poses are shared through the single recording snapshot above.
+    auto& snapshot = request.datasets.emplace_back();
+    snapshot.id = dataset.id;
+    snapshot.image_path = dataset.image_path;
+    snapshot.interpolate_pose = dataset.interpolate_pose;
+    snapshot.scan_before = dataset.scan_before;
+    snapshot.scan_after = dataset.scan_after;
+  }
+
+  if (!linked_projection_cache_) linked_projection_cache_ = std::make_unique<LinkedProjectionCache>();
+  auto* cache = linked_projection_cache_.get();
+  const auto generation = linked_projection_generation_;
+  const auto preview_path = pending_linked_preview_path_;
+  linked_projection_cancelled_ = false;
+  linked_projection_worker_ = std::thread([this, cache, generation, preview_path, request = std::move(request)] {
+    LinkedProjectionCache::Result result;
+    QImage preview;
+    try {
+      result = cache->project(request, linked_projection_cancelled_);
+      if (!linked_projection_cancelled_.load() && !preview_path.isEmpty()) {
+        preview = loadCameraPreview(preview_path);
+      }
+    } catch (const std::exception& error) {
+      result.errors << QStringLiteral("Linked image projection failed: %1").arg(QString::fromUtf8(error.what()));
+    }
+    QMetaObject::invokeMethod(this, [this, generation, result = std::move(result), preview_path,
+                                    preview = std::move(preview)]() mutable {
+      linked_projection_worker_.join();
+      if (!usesLinkedProjection()) {
+        cancelLinkedProjection();
+        return;
+      }
+      if (generation != linked_projection_generation_) {
+        if (linked_projection_pending_ && !linked_projection_debounce_.isActive()) startLinkedProjection();
+        return;
+      }
+      if (refreshLinkedImageFiles()) return;
+
+      linked_projection_pending_ = false;
+      const bool preview_changed = !preview_path.isEmpty() && preview_path == pending_linked_preview_path_;
+      if (preview_changed) {
+        camera_preview_ = std::move(preview);
+        pending_linked_preview_path_.clear();
+      }
+      if (result.rgb.size() != viewer_positions_.size()) {
+        result.rgb.fill(0.f, viewer_positions_.size());
+      }
+      viewer_rgb_ = std::move(result.rgb);
+      uploadViewerCloudBuffers(false);
+      if (preview_changed) emit cameraPreviewChanged();
+      if (!result.errors.empty()) {
+        const auto message = result.errors.join(QStringLiteral(" | "));
+        qCWarning(lcClcDataset).noquote() << message;
+        setStatus(message);
+      }
+    }, Qt::QueuedConnection);
+  });
 }
 
 const clc::RecordingEntry* AppController::recordingForDataset(const clc::DatasetEntry& dataset) const {
@@ -2733,14 +3081,19 @@ bool AppController::recordingDatasetPose(const clc::DatasetEntry& dataset, clc::
     error = "recording is missing for dataset: " + dataset.id;
     return false;
   }
+  return recordingDatasetPose(dataset, *recording, world_from_lidar, error);
+}
+
+bool AppController::recordingDatasetPose(const clc::DatasetEntry& dataset, const clc::RecordingEntry& recording,
+                                         clc::Mat4d& world_from_lidar, std::string& error) {
   clc::ScanAssociation association;
   const auto mode = dataset.interpolate_pose ? clc::PoseAssociationMode::Interpolate : clc::PoseAssociationMode::ClosestScan;
-  if (!clc::associate_image_with_scans(dataset.image_path, recording->pcd_paths, mode, association, error)) return false;
+  if (!clc::associate_image_with_scans(dataset.image_path, recording.pcd_paths, mode, association, error)) return false;
   if (association.before != dataset.scan_before || association.after != dataset.scan_after) {
-    error = "recording scan association changed for dataset: " + dataset.id;
+    error = "recording scan association changed";
     return false;
   }
-  return clc::associated_scan_pose(association, recording->scan_poses, world_from_lidar, error);
+  return clc::associated_scan_pose(association, recording.scan_poses, world_from_lidar, error);
 }
 
 /// Construct Alignment Input from current session state.
@@ -2911,11 +3264,26 @@ bool AppController::buildViewerExportCloud(glim_cloud_fusion::DensePointCloud &c
 
 /// Save Fused Pcd to a user-chosen file path.
 QString AppController::exportFusedPcd() {
-  reprojectViewerCameraRgb();
+  const bool linked = usesLinkedProjection();
+  const auto generation = linked_projection_generation_;
+  const int dataset_index = active_calibration_dataset_index_;
+  if (linked) {
+    refreshLinkedImageFiles();
+    if (linked_projection_pending_) {
+      setStatus(QStringLiteral("Camera colors are still updating. Retry the export when projection finishes."));
+      return {};
+    }
+    if (!viewer_recording_pose_valid_) {
+      setStatus(QStringLiteral("Cannot export in the active dataset's LiDAR frame because its pose is unavailable."));
+      return {};
+    }
+  } else {
+    reprojectViewerCameraRgb();
+  }
   glim_cloud_fusion::DensePointCloud export_cloud;
   std::vector<float> rgb;
   if (!buildViewerExportCloud(export_cloud, rgb)) {
-    if (fused_cloud_.points.empty()) {
+    if (linked || fused_cloud_.points.empty()) {
       setStatus(QStringLiteral("No point cloud to export"));
       return {};
     }
@@ -2926,6 +3294,12 @@ QString AppController::exportFusedPcd() {
       QFileDialog::getSaveFileName(nullptr, QStringLiteral("Export fused PCD"),
                                    QString(), QStringLiteral("PCD (*.pcd)"));
   if (path.isEmpty()) {
+    return {};
+  }
+  if (linked && usesLinkedProjection()) refreshLinkedImageFiles();
+  if (linked && (generation != linked_projection_generation_ || !usesLinkedProjection() ||
+                 dataset_index != active_calibration_dataset_index_)) {
+    setStatus(QStringLiteral("The linked projection changed during export. Retry the export."));
     return {};
   }
   std::string err;
@@ -4200,22 +4574,27 @@ void AppController::loadActiveDatasetCloudToViewer() {
     }
     clc::Mat4d world_from_lidar;
     std::string error;
-    if (!recordingDatasetPose(ds, world_from_lidar, error)) {
-      setStatus(QString::fromStdString(error));
-      return;
-    }
+    const bool pose_valid = recordingDatasetPose(ds, world_from_lidar, error);
+    if (!pose_valid) setStatus(QStringLiteral("%1: %2").arg(QString::fromStdString(ds.id), QString::fromStdString(error)));
     auto& cloud = recording_cloud_cache_[recording->id];
     if (!cloud) {
       cloud = std::make_shared<glim_cloud_fusion::DensePointCloud>();
       if (!clc::load_fused_dense_pcd(recording->fused_cloud_path, *cloud, error)) {
         recording_cloud_cache_.erase(recording->id);
+        clearViewerPointCloud();
         setStatus(QString::fromStdString(error));
         return;
       }
     }
+    if (cloud->points.empty()) {
+      clearViewerPointCloud();
+      setStatus(QStringLiteral("The fused recording cloud is empty"));
+      return;
+    }
     fused_cloud_ = *cloud;
     viewer_recording_id_ = recording->id;
-    viewer_world_from_lidar_ = world_from_lidar;
+    viewer_recording_pose_valid_ = pose_valid;
+    viewer_world_from_lidar_ = pose_valid ? world_from_lidar : clc::Mat4d::identity();
     fused_cloud_dataset_index_ = active_calibration_dataset_index_;
     fused_cloud_is_inspection_ = false;
     setPointCount(static_cast<int>(fused_cloud_.points.size()));
@@ -4539,6 +4918,7 @@ bool AppController::loadIntrinsicsFile(const QString &path) {
   }
   session_.camera = std::move(camera);
   session_.intrinsics_path = normalized.toStdString();
+  if (usesLinkedProjection()) reprojectViewerCameraRgb();
   setStatus(QStringLiteral("Intrinsics loaded (%1)")
                 .arg(QString::fromStdString(session_.camera.model)));
   qCInfo(lcClcDataset).noquote()
@@ -4591,7 +4971,8 @@ void AppController::setViewer(QObject *viewer) {
   refreshViewerAnnotationState();
   applySessionToViewer();
   if (!viewer_positions_.isEmpty()) {
-    reprojectViewerCameraRgb(true);
+    if (usesLinkedProjection()) uploadViewerCloudBuffers(true);
+    else reprojectViewerCameraRgb(true);
   } else if (!fused_cloud_.points.empty()) {
     uploadFusedCloudToViewer();
   } else if (preview_upload_pending_ ||
@@ -4734,7 +5115,7 @@ void AppController::uploadPreviewScanToViewer(bool preserve_view_state) {
 void AppController::uploadDenseCloudToViewer(
     const glim_cloud_fusion::DensePointCloud &cloud, bool preserve_view_state) {
   auto *item = qobject_cast<psiviz::PointCloudItem *>(viewer_);
-  if (!item || cloud.points.empty()) {
+  if ((!item && !usesLinkedProjection()) || cloud.points.empty()) {
     return;
   }
   QVector<float> positions;
@@ -4797,13 +5178,11 @@ void AppController::uploadDenseCloudToViewer(
       emit viewerColormapChanged();
     }
   }
-  item->setScalarMin(viewer_colormap_min_);
-  item->setScalarMax(viewer_colormap_max_);
   viewer_color_points_valid_ = false;
   viewer_positions_ = positions;
   viewer_scalars_ = scalars;
   viewer_rgb_ = rgb;
-  syncColorModelFromSession();
+  if (usesLinkedProjection()) color_model_ = {};
   reprojectViewerCameraRgb(true);
   setPointCount(static_cast<int>(cloud.points.size()));
 }
@@ -5385,7 +5764,7 @@ void AppController::estimateInitialGuessFromCorrespondences() {
 
 /// React to Viewer Pose Changed.
 void AppController::onViewerPoseChanged() {
-  if (worker_running_) return;
+  if (worker_running_ || (usesLinkedProjection() && !viewer_recording_pose_valid_)) return;
   auto *item = qobject_cast<psiviz::PointCloudItem *>(viewer_);
   if (!item) {
     return;

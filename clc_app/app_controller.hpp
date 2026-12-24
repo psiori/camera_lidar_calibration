@@ -9,7 +9,10 @@
 #include <vector>
 
 #include <QImage>
+#include <QDateTime>
+#include <QFileSystemWatcher>
 #include <QObject>
+#include <QPointer>
 #include <QPointF>
 #include <QString>
 #include <QVariant>
@@ -322,6 +325,7 @@ public:
     if (worker_running_) return false;
     if (session_.camera.intrinsics.size() != 4) return false;
     if (main_work_tab_ == 3 || session_.calibration_datasets.empty()) return true;
+    if (usesLinkedProjection() && !viewer_recording_pose_valid_) return false;
     const auto& dataset = activeDatasetEntry();
     return dataset.recording_id.empty() || calibrationDatasetHasUsableCloud(active_calibration_dataset_index_);
   }
@@ -590,6 +594,14 @@ private:
   void resetSessionStructuredScanState();
   void refreshActiveDatasetVisuals();    /// Range image, viewer cloud, correspondences, preview.
   void reprojectViewerCameraRgb(bool geometry_changed = false); /// Re-run camera projection for viewer_rgb_.
+  void uploadViewerCloudBuffers(bool geometry_changed);
+  bool usesLinkedProjection() const;
+  void queueLinkedProjection();
+  void scheduleLinkedProjection();
+  void startLinkedProjection();
+  void cancelLinkedProjection();
+  bool refreshLinkedImageFiles(const QString& changed_path = {});
+  void updateLinkedImageWatches();
   /// Copy viewer buffers into a dense cloud + RGB suitable for PCD export.
   bool buildViewerExportCloud(glim_cloud_fusion::DensePointCloud& cloud_out,
                               std::vector<float>& rgb_out) const;
@@ -599,6 +611,8 @@ private:
   const clc::RecordingEntry* recordingForDataset(const clc::DatasetEntry& dataset) const;
   bool recordingDatasetPose(const clc::DatasetEntry& dataset, clc::Mat4d& world_from_lidar,
                             std::string& error) const;
+  static bool recordingDatasetPose(const clc::DatasetEntry& dataset, const clc::RecordingEntry& recording,
+                                   clc::Mat4d& world_from_lidar, std::string& error);
   void joinWorker();
   void setWorkerRunning(bool running);
 
@@ -619,6 +633,26 @@ private:
   QVector<float> viewer_rgb_;                             /// Per-point camera RGB for blending.
   std::string viewer_recording_id_;
   clc::Mat4d viewer_world_from_lidar_ = clc::Mat4d::identity();
+  bool viewer_recording_pose_valid_ = false;
+  struct LinkedProjectionCache;
+  struct LinkedImageFile {
+    QString path;
+    QDateTime modified;
+    QDateTime metadata_changed;
+    qint64 size;
+    bool readable;
+
+    bool operator==(const LinkedImageFile& other) const;
+  };
+  std::unique_ptr<LinkedProjectionCache> linked_projection_cache_;
+  std::vector<LinkedImageFile> linked_image_files_;
+  QFileSystemWatcher linked_image_watcher_;
+  std::uint64_t linked_image_revision_ = 0;
+  QTimer linked_projection_debounce_;
+  std::thread linked_projection_worker_;
+  std::atomic<bool> linked_projection_cancelled_{false};
+  std::uint64_t linked_projection_generation_ = 0;
+  bool linked_projection_pending_ = false;
   bool viewer_color_points_valid_ = false;
   std::vector<std::uint8_t> global_mask_pixels_;          /// Raster mask (255 = keep point).
   std::vector<clc::MaskPolygonOp> mask_ops_;              /// History of polygon mask edits.
@@ -664,9 +698,10 @@ private:
   std::optional<clc::Vec3d> pending_correspondence_3d_;   /// Lidar pick waiting for image click.
   std::optional<std::pair<double, double>> pending_correspondence_2d_;  /// Image click waiting for 3D.
   QImage camera_preview_;                                 /// Thumbnail of active dataset image.
+  QString pending_linked_preview_path_;                   /// Active preview to reload with the next linked projection.
   bool automatic_alignment_running_{false};
   std::atomic<bool> worker_running_{false};                 /// Fusion or alignment thread active.
   std::atomic<bool> worker_cancel_requested_{false};
   std::unique_ptr<std::thread> worker_;
-  class QObject* viewer_{nullptr};                          /// psiviz::PointCloudItem instance from QML.
+  QPointer<QObject> viewer_;                               /// psiviz::PointCloudItem instance from QML.
 };
