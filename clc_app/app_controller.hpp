@@ -296,7 +296,7 @@ public:
   bool canComputeInitialAlignment() const;
   bool manualInitialGuessSupportsMultiDataset() const;
   int initialAlignmentMethod() const { return initial_alignment_method_; }
-  QString automaticModelDirectory() const { return QString::fromStdString(session_.automatic_model_directory); }
+  QString automaticModelDirectory() const;
   void setAutomaticModelDirectory(const QString& path);
   bool lidarMountedUpsideDown() const { return session_.lidar_mounted_upside_down; }
   void setLidarMountedUpsideDown(bool value);
@@ -433,6 +433,7 @@ public:
   Q_INVOKABLE void estimateInitialGuessFromCorrespondences();
   Q_INVOKABLE void computeInitialAlignment();
   Q_INVOKABLE void browseAutomaticModelDirectory();
+  Q_INVOKABLE void downloadAutomaticModels();
   Q_INVOKABLE void clearCorrespondences();
   Q_INVOKABLE void pickImageCorrespondence(double u, double v);
   Q_INVOKABLE QString exportInspectionColoredPcd();

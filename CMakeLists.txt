@@ -69,7 +69,7 @@ if(BUILD_CLC_FUSION_CLI)
 endif()
 
 if(BUILD_CLC_APP)
-  find_package(Qt6 REQUIRED COMPONENTS Quick Widgets Qml Gui Core ShaderTools Test)
+  find_package(Qt6 REQUIRED COMPONENTS Quick Widgets Qml Gui Core Network ShaderTools Test)
   qt_standard_project_setup()
   add_subdirectory(psiviz)
   add_subdirectory(clc_app)

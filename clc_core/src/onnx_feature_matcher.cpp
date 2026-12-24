@@ -137,8 +137,10 @@ AutomaticAlignmentResult compute_automatic_initial_guess_enabled(
     std::ifstream file(input.options.manifest_path);
     if (!file) throw std::runtime_error("model manifest is missing");
     auto manifest = nlohmann::json::parse(file);
+    const auto variant = manifest.value("variant", std::string());
+    const bool published_models = variant == "aliked-n16rot-lightglue";
     if (manifest.value("version", 0) != 1 ||
-        manifest.value("variant", std::string()) != "aliked-n16-lightglue")
+        (variant != "aliked-n16-lightglue" && !published_models))
       throw std::runtime_error("unsupported model contract");
     if (sha256(input.options.extractor_path) != manifest.at("extractor_sha256").get<std::string>() ||
         sha256(input.options.matcher_path) != manifest.at("matcher_sha256").get<std::string>())
@@ -200,21 +202,37 @@ AutomaticAlignmentResult compute_automatic_initial_guess_enabled(
         const int64_t kshape[] = {2, count, 2}, dshape[] = {2, count, 128};
         Ort::Value values[] = {Ort::Value::CreateTensor<float>(memory, kp.data(), kp.size(), kshape, 3),
                                Ort::Value::CreateTensor<float>(memory, desc.data(), desc.size(), dshape, 3)};
-        const char* ins[] = {"keypoints", "descriptors"};
-        const char* outs[] = {"matches", "scores"};
-        auto matches = matcher.Run(Ort::RunOptions{nullptr}, ins, values, 2, outs, 2);
+        std::vector<Ort::Value> matches;
+        if (published_models) {
+          const int64_t kp_shape[] = {1, count, 2}, desc_shape[] = {1, count, 128};
+          Ort::Value separate[] = {
+              Ort::Value::CreateTensor<float>(memory, kp.data(), 2 * count, kp_shape, 3),
+              Ort::Value::CreateTensor<float>(memory, kp.data() + 2 * count, 2 * count, kp_shape, 3),
+              Ort::Value::CreateTensor<float>(memory, desc.data(), 128 * count, desc_shape, 3),
+              Ort::Value::CreateTensor<float>(memory, desc.data() + 128 * count, 128 * count, desc_shape, 3)};
+          const char* ins[] = {"kpts0", "kpts1", "desc0", "desc1"};
+          const char* outs[] = {"matches0", "mscores0"};
+          matches = matcher.Run(Ort::RunOptions{nullptr}, ins, separate, 4, outs, 2);
+        } else {
+          const char* ins[] = {"keypoints", "descriptors"};
+          const char* outs[] = {"matches", "scores"};
+          matches = matcher.Run(Ort::RunOptions{nullptr}, ins, values, 2, outs, 2);
+        }
         auto m = matches[0].GetTensorTypeAndShapeInfo();
         auto s = matches[1].GetTensorTypeAndShapeInfo();
         auto shape = m.GetShape();
         if (m.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
-            s.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || shape.size() != 2 || shape[1] != 3 ||
+            s.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || shape.size() != 2 ||
+            shape[1] != (published_models ? 2 : 3) ||
             shape[0] < 0 || s.GetElementCount() != size_t(shape[0]))
           throw std::runtime_error("invalid LightGlue output shape");
         const int64_t* indices = matches[0].GetTensorData<int64_t>();
         const float* scores = matches[1].GetTensorData<float>();
         for (int64_t i = 0; i < shape[0]; ++i) {
-          int64_t ia = indices[3 * i + 1], ib = indices[3 * i + 2];
-          if (indices[3 * i] != 0 || ia < 0 || ib < 0 || ia >= count || ib >= count ||
+          const int stride = published_models ? 2 : 3;
+          int64_t ia = indices[stride * i + (published_models ? 0 : 1)],
+                  ib = indices[stride * i + (published_models ? 1 : 2)];
+          if ((!published_models && indices[stride * i] != 0) || ia < 0 || ib < 0 || ia >= count || ib >= count ||
               !std::isfinite(scores[i]))
             throw std::runtime_error("invalid LightGlue match");
           if (scores[i] < input.options.score_threshold || a.scores[ia] < 0.01f || b.scores[ib] < 0.01f)

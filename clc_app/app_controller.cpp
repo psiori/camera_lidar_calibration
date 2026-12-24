@@ -22,6 +22,13 @@
 #include <QSaveFile>
 #include <QDir>
 #include <QUuid>
+#include <QStandardPaths>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QCryptographicHash>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <camera/create_camera.hpp>
 
 #include <clc_core/calibration_providers.hpp>
@@ -42,6 +49,11 @@
 // File-local helpers for QVariant/QML geometry and display images (not exposed to QML).
 
 namespace {
+
+QString defaultAutomaticModelDirectory() {
+  return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation))
+      .filePath(QStringLiteral("camera_lidar_calibration/models/bukuroo-1c577ac"));
+}
 
 /// Parse a QPointF from QVariant (point type or {x,y} map).
 std::optional<QPointF> variantToPoint(const QVariant &value) {
@@ -1559,7 +1571,12 @@ QString AppController::initialAlignmentBlockReason() const {
   }
   if (initial_alignment_method_ == 1) {
     if (!clc::automatic_alignment_available()) return QStringLiteral("Automatic matching is not enabled in this build.");
-    if (session_.automatic_model_directory.empty()) return QStringLiteral("Choose a model directory.");
+    QString model_path = automaticModelDirectory();
+    if (QDir::isRelativePath(model_path)) model_path = QDir(session_directory_).absoluteFilePath(model_path);
+    QDir models(model_path);
+    if (!models.exists(QStringLiteral("aliked.onnx")) || !models.exists(QStringLiteral("lightglue.onnx")) ||
+        !models.exists(QStringLiteral("model_contract.json")))
+      return QStringLiteral("Download the automatic alignment models first.");
     return {};
   }
   const int count = correspondenceCount();
@@ -4870,6 +4887,11 @@ void AppController::clearCorrespondences() {
   setStatus(QStringLiteral("Correspondences cleared for active dataset"));
 }
 
+QString AppController::automaticModelDirectory() const {
+  return session_.automatic_model_directory.empty() ? defaultAutomaticModelDirectory()
+      : QString::fromStdString(session_.automatic_model_directory);
+}
+
 void AppController::setAutomaticModelDirectory(const QString& path) {
   if (worker_running_) return;
   session_.automatic_model_directory = path.toStdString();
@@ -4908,6 +4930,72 @@ void AppController::browseAutomaticModelDirectory() {
   const QString path = QFileDialog::getExistingDirectory(nullptr, QStringLiteral("Choose model directory"),
                                                          automaticModelDirectory());
   if (!path.isEmpty()) setAutomaticModelDirectory(path);
+}
+
+void AppController::downloadAutomaticModels() {
+  if (worker_running_) return;
+  struct DownloadState {
+    QByteArray data[2];
+    QString error;
+    int completed = 0;
+  };
+  auto state = std::make_shared<DownloadState>();
+  auto* manager = new QNetworkAccessManager(this);
+  const QString base = QStringLiteral("https://huggingface.co/bukuroo/ALIKED-LightGlue-ONNX/resolve/1c577ac/");
+  const QString names[] = {QStringLiteral("aliked-n16rot-top1k-640.onnx"),
+                           QStringLiteral("lightglue_for_aliked.onnx")};
+  const QByteArray hashes[] = {"b46868de0794ea0f2d878985d99dc17d3639dfab85d852994254a4cdf0cdc0ea",
+                                "33fffedd24f39f25b139fb66f9090481d276799cef7b0ea56eb6bc0986987c38"};
+  const qint64 sizes[] = {6438045, 45844463};
+  setWorkerRunning(true);
+  setStatus(QStringLiteral("Downloading automatic alignment models..."));
+  for (int i = 0; i < 2; ++i) {
+    QNetworkRequest request{QUrl(base + names[i])};
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(120000);
+    auto* reply = manager->get(request);
+    connect(reply, &QNetworkReply::downloadProgress, this, [reply, limit = sizes[i]](qint64 received, qint64) {
+      if (received > limit) reply->abort();
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, state, manager, reply, i, expected = hashes[i], size = sizes[i]] {
+      if (reply->error() != QNetworkReply::NoError) {
+        state->error = reply->errorString();
+      } else {
+        state->data[i] = reply->readAll();
+        if (state->data[i].size() != size || QCryptographicHash::hash(state->data[i], QCryptographicHash::Sha256).toHex() != expected)
+          state->error = QStringLiteral("Downloaded model failed its integrity check");
+      }
+      reply->deleteLater();
+      if (++state->completed != 2) return;
+      manager->deleteLater();
+      const QString directory = defaultAutomaticModelDirectory();
+      if (state->error.isEmpty() && !QDir().mkpath(directory))
+        state->error = QStringLiteral("Could not create model directory: %1").arg(directory);
+      const QString files[] = {QStringLiteral("aliked.onnx"), QStringLiteral("lightglue.onnx")};
+      for (int n = 0; n < 2 && state->error.isEmpty(); ++n) {
+        QSaveFile file(QDir(directory).filePath(files[n]));
+        if (!file.open(QIODevice::WriteOnly) || file.write(state->data[n]) != state->data[n].size() || !file.commit())
+          state->error = QStringLiteral("Could not save model: %1").arg(file.errorString());
+      }
+      if (state->error.isEmpty()) {
+        QJsonObject manifest{{"version", 1}, {"variant", "aliked-n16rot-lightglue"}, {"size", 640}, {"features", 1000},
+          {"extractor_sha256", QStringLiteral("b46868de0794ea0f2d878985d99dc17d3639dfab85d852994254a4cdf0cdc0ea")},
+          {"matcher_sha256", QStringLiteral("33fffedd24f39f25b139fb66f9090481d276799cef7b0ea56eb6bc0986987c38")}};
+        QSaveFile file(QDir(directory).filePath(QStringLiteral("model_contract.json")));
+        const QByteArray json = QJsonDocument(manifest).toJson();
+        if (!file.open(QIODevice::WriteOnly) || file.write(json) != json.size() || !file.commit())
+          state->error = QStringLiteral("Could not save model manifest: %1").arg(file.errorString());
+      }
+      setWorkerRunning(false);
+      if (!state->error.isEmpty()) {
+        setStatus(QStringLiteral("Model download failed: %1").arg(state->error));
+      } else {
+        setAutomaticModelDirectory(directory);
+        setStatus(QStringLiteral("Automatic alignment models downloaded to %1").arg(directory));
+      }
+      emit correspondencesChanged();
+    });
+  }
 }
 
 void AppController::computeInitialAlignment() {

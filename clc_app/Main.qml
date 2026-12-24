@@ -683,6 +683,12 @@ ApplicationWindow {
                             }
                             Button { text: "Browse…"; enabled: !controller.busyWorking; onClicked: controller.browseAutomaticModelDirectory() }
                         }
+                        Button {
+                            visible: controller.initialAlignmentMethod === 1
+                            text: "Download models"
+                            enabled: !controller.busyWorking
+                            onClicked: controller.downloadAutomaticModels()
+                        }
                         CheckBox {
                             visible: controller.initialAlignmentMethod === 1
                             text: "LiDAR mounted upside down"

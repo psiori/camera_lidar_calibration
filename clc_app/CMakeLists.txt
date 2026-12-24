@@ -32,6 +32,7 @@ target_link_libraries(clc_app PRIVATE
   Qt6::QmlModels
   Qt6::Gui
   Qt6::Core
+  Qt6::Network
   clc_core
   psiviz
   psivizplugin
@@ -67,6 +68,7 @@ target_link_libraries(clc_mask_editor_polygon_test PRIVATE
   Qt6::QmlModels
   Qt6::Gui
   Qt6::Core
+  Qt6::Network
   Qt6::Test
   clc_core
   psiviz

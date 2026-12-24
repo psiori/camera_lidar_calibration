@@ -1,5 +1,12 @@
 # Automatic alignment models
 
+The app's **Download models** button downloads ALIKED n16rot and LightGlue from
+the pinned [bukuroo/ALIKED-LightGlue-ONNX](https://huggingface.co/bukuroo/ALIKED-LightGlue-ONNX/tree/1c577ac)
+model repository. The files are checked and saved in the user's application data
+directory, under `camera_lidar_calibration/models/bukuroo-1c577ac`. Python is not
+needed to download or run them. The steps below describe an alternative offline
+export of standard ALIKED n16 and LightGlue.
+
 The app runs the models through C++ ONNX Runtime. Python is only needed to
 export and validate models offline. ONNX Runtime **1.32 or newer**, with the CPU
 provider, is required: version 1.24.4 cannot execute the exported DeformConv

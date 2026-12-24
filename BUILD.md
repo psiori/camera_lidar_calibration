@@ -147,9 +147,11 @@ CALIB_AUTO_INITIAL_ALIGNMENT=True CALIB_BUILD_DIR="$PWD/build-auto" \
   bash scripts/build-app.sh
 ```
 
-Prepare the models using [the offline export instructions](tools/automatic_alignment/README.md).
-Choose the resulting model directory under **Initial alignment**, select
-**Automatic ALIKED + LightGlue**, and check **LiDAR mounted upside down** if
+Under **Initial alignment**, select **Automatic ALIKED + LightGlue** and click
+**Download models**. The app saves the models in the user's application data
+directory (on macOS, `~/Library/Application Support/camera_lidar_calibration/models/bukuroo-1c577ac`).
+You can also select models prepared using [the offline export instructions](tools/automatic_alignment/README.md).
+Check **LiDAR mounted upside down** if
 appropriate. Compute the initial alignment. The app uses each ready calibration
 image and its image-time LiDAR pose. It searches 24 overlapping 140° equirectangular
 views and a full panorama, estimates one transform, and replaces participating
