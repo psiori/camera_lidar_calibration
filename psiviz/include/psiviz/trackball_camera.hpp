@@ -22,7 +22,7 @@ class TrackballCamera {
   void dolly(float delta);
   void spin(float dx, float dy);
   void reset();
-  void flyTo(const clc::Vec3f& target, float duration_sec = 0.35f);
+  void flyTo(const clc::Vec3f& target, float duration_sec = 0.35f / 1.5f);
   void tick(float dt_sec);
   [[nodiscard]] bool isFlying() const { return fly_t_ < 1.f; }
 
@@ -59,7 +59,7 @@ class TrackballCamera {
   clc::Vec3f fly_start_focal_{};
   clc::Vec3f fly_start_position_{};
   float fly_t_{1.f};
-  float fly_duration_{0.35f};
+  float fly_duration_{0.35f / 1.5f};
   float fly_distance_{0.f};
 };
 

@@ -602,6 +602,9 @@ private:
   QVector<float> viewer_positions_;                       /// Last cloud uploaded to psiviz (xyz).
   QVector<float> viewer_scalars_;                         /// Per-point scalar channel for colormap.
   QVector<float> viewer_rgb_;                             /// Per-point camera RGB for blending.
+  std::string viewer_recording_id_;
+  clc::Mat4d viewer_world_from_lidar_ = clc::Mat4d::identity();
+  bool viewer_color_points_valid_ = false;
   std::vector<std::uint8_t> global_mask_pixels_;          /// Raster mask (255 = keep point).
   std::vector<clc::MaskPolygonOp> mask_ops_;              /// History of polygon mask edits.
   clc::Polygon2f pending_mask_polygon_;                   /// Polygon awaiting keep/remove.

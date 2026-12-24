@@ -1,5 +1,7 @@
 #pragma once
 
+#include <clc/linalg.hpp>
+
 namespace psiviz {
 
 /// Pinhole frustum drawn in the camera image frame (+X right, +Y down, +Z optical axis).
@@ -19,6 +21,7 @@ struct CameraFrustumParams {
 struct CalibrationSceneOverlayState {
   bool camera_triad{false};
   bool lidar_triad{false};
+  clc::Mat4f lidar_pose{clc::Mat4f::identity()};
   CameraFrustumParams frustum{};
 };
 

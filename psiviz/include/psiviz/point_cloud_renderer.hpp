@@ -47,7 +47,8 @@ class PointCloudRenderer {
   /// Lidar triad and camera frustum lines (camera pose comes from @p gizmo).
   void setCalibrationSceneOverlays(const CalibrationSceneOverlayState& state);
   /// Draw point cloud, pick pass if needed, scene overlays, and sphere markers.
-  void render(QRhiCommandBuffer* cb, const TrackballCamera& camera, const PoseGizmo& gizmo, QRhiRenderTarget* rt);
+  void render(QRhiCommandBuffer* cb, const TrackballCamera& camera, const PoseGizmo& gizmo, QRhiRenderTarget* rt,
+              bool interacting = false);
 
  private:
   /// One in-flight or queued GPU pick at a screen location.
@@ -75,6 +76,7 @@ class PointCloudRenderer {
   struct RhiResources;
   std::unique_ptr<RhiResources> rhi_resources_;
   int point_count_{0};
+  int preview_point_count_{0};
   int width_{0};
   int height_{0};
   float blend_weight_{0.f};

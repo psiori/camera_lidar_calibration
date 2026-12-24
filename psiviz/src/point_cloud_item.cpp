@@ -67,6 +67,7 @@ class PointCloudRendererItem : public QQuickRhiItemRenderer {
     scalar_min_ = static_cast<float>(cloud_item->scalar_min_);
     scalar_max_ = static_cast<float>(cloud_item->scalar_max_);
     camera_ = cloud_item->camera_;
+    interacting_ = cloud_item->interaction_timer_.isActive();
     gizmo_ = cloud_item->gizmo_;
     dpr_ = cloud_item->window() ? cloud_item->window()->devicePixelRatio() : 1.0;
     width_ = std::max(1, static_cast<int>(cloud_item->width()));
@@ -128,7 +129,7 @@ class PointCloudRendererItem : public QQuickRhiItemRenderer {
     }
     const bool flying_before = camera_.isFlying();
     camera_.tick(1.f / 60.f);
-    renderer_->render(cb, camera_, gizmo_, renderTarget());
+    renderer_->render(cb, camera_, gizmo_, renderTarget(), interacting_ || camera_.isFlying());
 
     if (pick_pending_resolve_) {
       std::uint32_t point_id = 0;
@@ -241,6 +242,7 @@ class PointCloudRendererItem : public QQuickRhiItemRenderer {
   bool emit_pose_{false};
   TrackballCamera render_camera_;
   bool camera_sync_from_render_{false};
+  bool interacting_{false};
   QPointer<PointCloudItem> item_;
 };
 
@@ -249,6 +251,13 @@ PointCloudItem::PointCloudItem(QQuickItem* parent) : QQuickRhiItem(parent) {
   setAcceptHoverEvents(true);
   setAcceptedMouseButtons(Qt::AllButtons);
   setFocus(true);
+  interaction_timer_.setSingleShot(true);
+  interaction_timer_.setInterval(150);
+  connect(&interaction_timer_, &QTimer::timeout, this, [this]() { update(); });
+}
+
+void PointCloudItem::markInteraction() {
+  interaction_timer_.start();
 }
 
 void PointCloudItem::setBlendWeight(double w) {
@@ -411,6 +420,16 @@ void PointCloudItem::setGizmoEnabled(bool e) {
 void PointCloudItem::setSceneOverlayTriads(bool camera_triad, bool lidar_triad) {
   scene_overlays_.camera_triad = camera_triad;
   scene_overlays_.lidar_triad = lidar_triad;
+  update();
+}
+
+void PointCloudItem::setLidarPoseMatrix(const QVariantList& values) {
+  if (values.size() != 16) return;
+  for (int c = 0; c < 4; ++c) {
+    for (int r = 0; r < 4; ++r) {
+      scene_overlays_.lidar_pose(r, c) = values[c * 4 + r].toFloat();
+    }
+  }
   update();
 }
 
@@ -668,6 +687,7 @@ bool PointCloudItem::event(QEvent* event) {
       return true;
     }
     if (result.action != InputAction::None) {
+      markInteraction();
       update();
       return true;
     }
@@ -683,6 +703,7 @@ bool PointCloudItem::event(QEvent* event) {
       emit poseChanged();
     }
     if (result.action != InputAction::None) {
+      markInteraction();
       update();
       return true;
     }
@@ -712,6 +733,7 @@ bool PointCloudItem::event(QEvent* event) {
   if (event->type() == QEvent::Wheel) {
     const auto* wheel = static_cast<QWheelEvent*>(event);
     if (input_.wheel(*wheel).action != InputAction::None) {
+      markInteraction();
       update();
       return true;
     }

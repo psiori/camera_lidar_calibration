@@ -75,11 +75,11 @@ void appendLine(std::vector<GizmoVertex>& v, const clc::Vec3f& start, const clc:
   v.push_back({end.x, end.y, end.z, r, g, b});
 }
 
-void appendLidarTriad(std::vector<GizmoVertex>& v, float axis_len) {
-  const clc::Vec3f o{0.f, 0.f, 0.f};
-  appendAxis(v, o, clc::Vec3f{1.f, 0.f, 0.f}, axis_len, 1.f, 0.2f, 0.2f);
-  appendAxis(v, o, clc::Vec3f{0.f, 1.f, 0.f}, axis_len, 0.2f, 1.f, 0.2f);
-  appendAxis(v, o, clc::Vec3f{0.f, 0.f, 1.f}, axis_len, 0.3f, 0.4f, 1.f);
+void appendLidarTriad(std::vector<GizmoVertex>& v, float axis_len, const clc::Mat4f& pose) {
+  const clc::Vec3f o = clc::translation(pose);
+  appendAxis(v, o, clc::rotationColumn(pose, 0), axis_len, 1.f, 0.2f, 0.2f);
+  appendAxis(v, o, clc::rotationColumn(pose, 1), axis_len, 0.2f, 1.f, 0.2f);
+  appendAxis(v, o, clc::rotationColumn(pose, 2), axis_len, 0.3f, 0.4f, 1.f);
 }
 
 void appendCameraFrustum(std::vector<GizmoVertex>& v, const clc::Mat4f& pose, const CameraFrustumParams& frustum) {
@@ -112,6 +112,7 @@ void appendCameraFrustum(std::vector<GizmoVertex>& v, const clc::Mat4f& pose, co
 
 struct PointCloudRenderer::RhiResources {
   std::unique_ptr<QRhiBuffer> vertex_buffer;
+  std::unique_ptr<QRhiBuffer> preview_vertex_buffer;
   std::unique_ptr<QRhiBuffer> uniform_buffer;
   std::unique_ptr<QRhiGraphicsPipeline> pipeline;
   std::unique_ptr<QRhiShaderResourceBindings> srb;
@@ -172,10 +173,12 @@ void PointCloudRenderer::releaseResources() {
     rhi_resources_->pipeline.reset();
     rhi_resources_->uniform_buffer.reset();
     rhi_resources_->vertex_buffer.reset();
+    rhi_resources_->preview_vertex_buffer.reset();
   }
   initialized_ = false;
   pipeline_ready_ = false;
   point_count_ = 0;
+  preview_point_count_ = 0;
   shape_vertex_count_ = 0;
 }
 
@@ -524,7 +527,7 @@ void PointCloudRenderer::uploadSceneOverlays(const PoseGizmo& gizmo) {
   }
   std::vector<GizmoVertex> verts;
   if (scene_overlays_.lidar_triad) {
-    appendLidarTriad(verts, 1.f);
+    appendLidarTriad(verts, 1.f, scene_overlays_.lidar_pose);
   }
   const bool draw_camera_frame =
       scene_overlays_.camera_triad || scene_overlays_.frustum.valid;
@@ -560,6 +563,7 @@ void PointCloudRenderer::uploadSceneOverlays(const PoseGizmo& gizmo) {
 }
 
 void PointCloudRenderer::uploadPointCloud(const PointCloudData& data, QRhiRenderTarget* rt) {
+  preview_point_count_ = 0;
   if (!rhi_ || data.point_count == 0) {
     point_count_ = 0;
     return;
@@ -597,6 +601,33 @@ void PointCloudRenderer::uploadPointCloud(const PointCloudData& data, QRhiRender
   std::memcpy(ptr, vertices.data(), bytes);
   vb->endFullDynamicBufferUpdateForCurrentFrame();
   point_count_ = static_cast<int>(data.point_count);
+
+  // Keep a representative subset on the GPU so navigation does not need to
+  // upload or scan the full cloud for every frame.
+  constexpr std::uint64_t kPreviewLimit = 400000;
+  if (data.point_count > kPreviewLimit) {
+    const std::uint64_t stride = (data.point_count + kPreviewLimit - 1) / kPreviewLimit;
+    std::vector<GpuVertex> preview;
+    preview.reserve((data.point_count + stride - 1) / stride);
+    for (std::uint64_t i = 0; i < data.point_count; i += stride) {
+      preview.push_back(vertices[i]);
+    }
+    auto& buffer = rhi_resources_->preview_vertex_buffer;
+    const quint32 preview_bytes = static_cast<quint32>(preview.size() * sizeof(GpuVertex));
+    if (!buffer) {
+      buffer.reset(rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer, preview_bytes));
+      buffer->create();
+    } else if (buffer->size() < preview_bytes) {
+      buffer->setSize(preview_bytes);
+      buffer->create();
+    }
+    void* preview_ptr = buffer->beginFullDynamicBufferUpdateForCurrentFrame();
+    if (preview_ptr) {
+      std::memcpy(preview_ptr, preview.data(), preview_bytes);
+      buffer->endFullDynamicBufferUpdateForCurrentFrame();
+      preview_point_count_ = static_cast<int>(preview.size());
+    }
+  }
 }
 
 void PointCloudRenderer::renderPickPass(QRhiCommandBuffer* cb, const TrackballCamera& camera, int fb_w, int fb_h,
@@ -671,7 +702,7 @@ void PointCloudRenderer::renderPickPass(QRhiCommandBuffer* cb, const TrackballCa
 }
 
 void PointCloudRenderer::render(QRhiCommandBuffer* cb, const TrackballCamera& camera, const PoseGizmo& gizmo,
-                                QRhiRenderTarget* rt) {
+                                QRhiRenderTarget* rt, bool interacting) {
   auto& res = *rhi_resources_;
   if (!rt) {
     return;
@@ -713,9 +744,10 @@ void PointCloudRenderer::render(QRhiCommandBuffer* cb, const TrackballCamera& ca
     cb->setGraphicsPipeline(res.pipeline.get());
     cb->setViewport({0, 0, static_cast<float>(fb_w), static_cast<float>(fb_h)});
     cb->setShaderResources();
-    const QRhiCommandBuffer::VertexInput vbuf(res.vertex_buffer.get(), 0);
+    const bool use_preview = interacting && preview_point_count_ > 0;
+    const QRhiCommandBuffer::VertexInput vbuf(use_preview ? res.preview_vertex_buffer.get() : res.vertex_buffer.get(), 0);
     cb->setVertexInput(0, 1, &vbuf);
-    cb->draw(point_count_);
+    cb->draw(use_preview ? preview_point_count_ : point_count_);
   }
   if (res.gizmo_pipeline && gizmo_vertex_count_ > 0) {
     GizmoUniform gu{};

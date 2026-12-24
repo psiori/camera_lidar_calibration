@@ -8,6 +8,7 @@
 
 #include <QPointF>
 #include <QQuickRhiItem>
+#include <QTimer>
 
 class QKeyEvent;
 #include <QtQml/qqmlregistration.h>
@@ -87,6 +88,7 @@ class PointCloudItem : public QQuickRhiItem {
                                               double image_width, double image_height, double depth_meters);
   /// Toggle RGB axis triads (camera pose and lidar origin) independently of the frustum.
   Q_INVOKABLE void setSceneOverlayTriads(bool camera_triad, bool lidar_triad);
+  Q_INVOKABLE void setLidarPoseMatrix(const QVariantList& values);
   /// Navigation keys (`f`, `+`, `-`, `r`, `h`, `z`) for QML forwarding when the pointer is over the viewport.
   Q_INVOKABLE bool handleNavigationKey(int key, int modifiers);
   Q_INVOKABLE void bumpPointSize(double delta);
@@ -132,6 +134,7 @@ class PointCloudItem : public QQuickRhiItem {
   bool processNavigationKey(QKeyEvent* key_event);
   [[nodiscard]] float effectiveMarkerSphereRadius() const;
   void rebuildSphereMarkersFromPositions();
+  void markInteraction();
 
   int pick_x_{0};                      /// Pick request X in item coordinates.
   int pick_y_{0};                      /// Pick request Y in item coordinates.
@@ -141,6 +144,7 @@ class PointCloudItem : public QQuickRhiItem {
   bool emit_pose_{false};              /// Emit poseChanged after gizmo drag.
   QPointF last_mouse_;                 /// Cached pointer for picks and fly-to.
   bool pointer_position_valid_{false};
+  QTimer interaction_timer_;
 
   TrackballCamera camera_;
   PoseGizmo gizmo_;

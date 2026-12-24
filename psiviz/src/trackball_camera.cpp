@@ -205,7 +205,10 @@ void TrackballCamera::tick(float dt_sec) {
   const float s1 = smooth(fly_t_);
   const clc::Vec3f delta = fly_target_ - fly_start_focal_;
   focal_ = fly_start_focal_ + delta * s1;
-  position_ = fly_start_position_ + delta * s1;
+  const clc::Vec3f offset = fly_start_position_ - fly_start_focal_;
+  const float distance = clc::length(offset);
+  const float end_scale = distance > 0.05f ? std::max(0.5f, 0.05f / distance) : 1.f;
+  position_ = focal_ + offset * (1.f + (end_scale - 1.f) * s1);
   if (fly_t_ >= 1.f) {
     orthogonalizeViewUp();
   }

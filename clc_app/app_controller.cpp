@@ -102,11 +102,6 @@ clc::Mat4f mat4dToMat4f(const clc::Mat4d& T) {
   return m;
 }
 
-/// Session `T_camera_lidar` maps lidar points into the camera frame; draw pose is its inverse.
-QVariantList cameraPoseInLidarFrameMatrix(const clc::Mat4d& T_camera_lidar) {
-  return mat4dToPoseMatrix(clc::inverseRigid(T_camera_lidar));
-}
-
 /// Apply JET colormap and optional vertical stretch for the range-image QML item.
 QImage rangeImageToDisplay(const clc::RangeImage &image,
                            clc::RangeImageChannel channel, float min_v,
@@ -690,20 +685,40 @@ void AppController::setActiveCalibrationDatasetIndex(int index) {
   if (active_calibration_dataset_index_ == clamped) {
     return;
   }
+  const auto& previous = session_.calibration_datasets[static_cast<std::size_t>(active_calibration_dataset_index_)];
+  const auto& next = session_.calibration_datasets[static_cast<std::size_t>(clamped)];
+  const bool same_recording = !previous.recording_id.empty() && previous.recording_id == next.recording_id &&
+                              viewer_recording_id_ == next.recording_id && !viewer_positions_.isEmpty();
   active_calibration_dataset_index_ = clamped;
   pending_correspondence_3d_.reset();
   pending_correspondence_2d_.reset();
   selected_correspondence_row_ = -1;
   // Fused vs preview intensities use different scales; recompute colormap limits per dataset.
-  viewer_scalar_bounds_valid_ = false;
+  if (!same_recording) viewer_scalar_bounds_valid_ = false;
   syncActiveDatasetFusionToSession();
   emit calibrationDatasetsChanged();
   emit sessionPathsChanged();
   emit scanTimeChanged();
   emit fusionParamsChanged();
   emit pcdCatalogChanged();
-  refreshActiveDatasetVisuals();
-  if (!mask_editor_open_) {
+  if (same_recording) {
+    clc::Mat4d pose;
+    std::string error;
+    if (recordingDatasetPose(next, pose, error)) {
+      viewer_world_from_lidar_ = pose;
+      fused_cloud_dataset_index_ = clamped;
+      invalidateProjectionImageCache();
+      refreshCameraPreview();
+      applySessionToViewer();
+      reprojectViewerCameraRgb();
+    } else {
+      setStatus(QString::fromStdString(error));
+      refreshActiveDatasetVisuals();
+    }
+  } else {
+    refreshActiveDatasetVisuals();
+  }
+  if (!same_recording && !mask_editor_open_) {
     refreshRangeImage();
   }
   refreshViewerAnnotationState();
@@ -2309,6 +2324,7 @@ void AppController::clearFusedCloudCache() {
   fused_cloud_ = {};
   fused_cloud_dataset_index_.reset();
   fused_cloud_is_inspection_ = false;
+  viewer_recording_id_.clear();
 }
 
 /// AppController::clearCalibrationFusedCloudMemoryCache implementation.
@@ -2398,6 +2414,9 @@ void AppController::clearViewerPointCloud() {
   viewer_positions_.clear();
   viewer_scalars_.clear();
   viewer_rgb_.clear();
+  viewer_recording_id_.clear();
+  viewer_world_from_lidar_ = clc::Mat4d::identity();
+  viewer_color_points_valid_ = false;
   setPointCount(0);
   if (auto *item = qobject_cast<psiviz::PointCloudItem *>(viewer_)) {
     item->setPointCloudData({}, {}, {});
@@ -2578,6 +2597,8 @@ void AppController::syncColorModelFromSession() {
   color_model_.setCamera(camera);
   color_model_.setImage(projection_image_);
 
+  if (viewer_color_points_valid_) return;
+
   const int n = viewer_positions_.size() / 3;
   std::vector<clc::Vec3d> points;
   std::vector<double> intensities;
@@ -2590,6 +2611,7 @@ void AppController::syncColorModelFromSession() {
                               : 0.0);
   }
   color_model_.setPoints(points, intensities);
+  viewer_color_points_valid_ = true;
 }
 
 /// AppController::reprojectViewerCameraRgb implementation.
@@ -2603,7 +2625,8 @@ void AppController::reprojectViewerCameraRgb(bool geometry_changed) {
     viewer_rgb_.fill(0.f, viewer_positions_.size());
   } else {
     std::vector<float> rgb;
-    color_model_.projectCameraRgb(session_.T_camera_lidar, rgb);
+    const auto projection = clc::multiply(session_.T_camera_lidar, clc::inverseRigid(viewer_world_from_lidar_));
+    color_model_.projectCameraRgb(projection, rgb);
     viewer_rgb_ = QVector<float>(static_cast<int>(rgb.size()));
     if (!rgb.empty()) {
       std::memcpy(viewer_rgb_.data(), rgb.data(), rgb.size() * sizeof(float));
@@ -2781,11 +2804,13 @@ bool AppController::buildViewerExportCloud(glim_cloud_fusion::DensePointCloud &c
   }
   cloud_out.points.resize(static_cast<std::size_t>(point_count));
   cloud_out.intensities.resize(static_cast<std::size_t>(point_count));
+  const auto lidar_from_world = clc::inverseRigid(viewer_world_from_lidar_);
   for (int i = 0; i < point_count; ++i) {
     const int base = i * 3;
+    const auto point = clc::transformPoint(lidar_from_world,
+        {viewer_positions_[base], viewer_positions_[base + 1], viewer_positions_[base + 2]});
     cloud_out.points[static_cast<std::size_t>(i)] =
-        Eigen::Vector3d(viewer_positions_[base], viewer_positions_[base + 1],
-                        viewer_positions_[base + 2]);
+        Eigen::Vector3d(point.x, point.y, point.z);
     cloud_out.intensities[static_cast<std::size_t>(i)] =
         i < viewer_scalars_.size() ? static_cast<double>(viewer_scalars_[i]) : 0.0;
   }
@@ -3947,7 +3972,8 @@ void AppController::applySessionToViewer() {
   if (!item) {
     return;
   }
-  item->setPoseMatrix(cameraPoseInLidarFrameMatrix(session_.T_camera_lidar));
+  item->setPoseMatrix(mat4dToPoseMatrix(clc::multiply(viewer_world_from_lidar_, clc::inverseRigid(session_.T_camera_lidar))));
+  item->setLidarPoseMatrix(mat4dToPoseMatrix(viewer_world_from_lidar_));
   item->setCameraAxisLength(1.0);
 }
 
@@ -4024,6 +4050,8 @@ void AppController::loadActiveDatasetCloudToViewer() {
     return;
   }
   if (main_work_tab_ == 3) {
+    viewer_recording_id_.clear();
+    viewer_world_from_lidar_ = clc::Mat4d::identity();
     session_.ensurePrimaryInspection();
     auto &ds = activeDatasetEntry();
     if (fusedCloudBelongsToActiveContext() && !fused_cloud_.points.empty()) {
@@ -4063,6 +4091,8 @@ void AppController::loadActiveDatasetCloudToViewer() {
   if (!ds.recording_id.empty()) {
     const auto* recording = recordingForDataset(ds);
     if (!recording || !recording->fusion_complete) {
+      viewer_recording_id_.clear();
+      viewer_world_from_lidar_ = clc::Mat4d::identity();
       uploadActiveDatasetPreviewScanToViewer();
       return;
     }
@@ -4082,15 +4112,18 @@ void AppController::loadActiveDatasetCloudToViewer() {
       }
     }
     fused_cloud_ = *cloud;
-    clc::transform_dense_cloud_from_world(fused_cloud_, world_from_lidar);
+    viewer_recording_id_ = recording->id;
+    viewer_world_from_lidar_ = world_from_lidar;
     fused_cloud_dataset_index_ = active_calibration_dataset_index_;
     fused_cloud_is_inspection_ = false;
     setPointCount(static_cast<int>(fused_cloud_.points.size()));
     uploadFusedCloudToViewer();
-    reprojectViewerCameraRgb();
+    applySessionToViewer();
     refreshViewerAnnotationState();
     return;
   }
+  viewer_recording_id_.clear();
+  viewer_world_from_lidar_ = clc::Mat4d::identity();
   if (fusedCloudBelongsToActiveContext() && !fused_cloud_.points.empty()) {
     uploadFusedCloudToViewer();
     reprojectViewerCameraRgb();
@@ -4560,6 +4593,7 @@ void AppController::uploadLidarScanToViewer(const clc::PointXYZITCloud &cloud,
   }
   item->setScalarMin(viewer_colormap_min_);
   item->setScalarMax(viewer_colormap_max_);
+  viewer_color_points_valid_ = false;
   viewer_positions_ = positions;
   viewer_scalars_ = scalars;
   viewer_rgb_ = rgb;
@@ -4662,6 +4696,7 @@ void AppController::uploadDenseCloudToViewer(
   }
   item->setScalarMin(viewer_colormap_min_);
   item->setScalarMax(viewer_colormap_max_);
+  viewer_color_points_valid_ = false;
   viewer_positions_ = positions;
   viewer_scalars_ = scalars;
   viewer_rgb_ = rgb;
@@ -4703,13 +4738,14 @@ void AppController::syncCorrespondenceMarkers() {
       active_calibration_dataset_index_ < static_cast<int>(session_.calibration_datasets.size())) {
     const auto& ds = session_.calibration_datasets[static_cast<std::size_t>(active_calibration_dataset_index_)];
     for (const auto &c : ds.correspondences) {
-      positions << c.x << c.y << c.z;
+      const auto p = clc::transformPoint(viewer_world_from_lidar_, {c.x, c.y, c.z});
+      positions << p.x << p.y << p.z;
     }
   }
   item->setSphereMarkerPositions(positions);
   if (pending_correspondence_3d_) {
-    item->setPendingSphereMarker((*pending_correspondence_3d_).x, (*pending_correspondence_3d_).y,
-                                 (*pending_correspondence_3d_).z);
+    const auto p = clc::transformPoint(viewer_world_from_lidar_, *pending_correspondence_3d_);
+    item->setPendingSphereMarker(p.x, p.y, p.z);
   } else {
     item->clearPendingSphereMarker();
   }
@@ -4751,6 +4787,10 @@ void AppController::finalizePendingCorrespondenceIfReady() {
 
 /// Handle a 3D pick from the viewer for correspondence pairing.
 void AppController::onPointPicked(double x, double y, double z) {
+  const auto point = clc::transformPoint(clc::inverseRigid(viewer_world_from_lidar_), {x, y, z});
+  x = point.x;
+  y = point.y;
+  z = point.z;
   qCInfo(lcClcLabeling).noquote()
       << QStringLiteral("3D pick: x=%1 y=%2 z=%3")
              .arg(x, 0, 'f', 4)
@@ -5227,7 +5267,8 @@ void AppController::onViewerPoseChanged() {
       T(r, c) = m[k++].toDouble();
     }
   }
-  session_.T_camera_lidar_initial = T;
+  session_.T_camera_lidar_initial = viewer_recording_id_.empty()
+      ? T : clc::multiply(clc::inverseRigid(T), viewer_world_from_lidar_);
   session_.T_camera_lidar = session_.T_camera_lidar_initial;
   session_.extrinsic_available = true;
   refreshViewerAnnotationState();
