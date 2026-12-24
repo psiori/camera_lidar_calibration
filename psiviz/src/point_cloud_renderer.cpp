@@ -75,14 +75,15 @@ void appendLine(std::vector<GizmoVertex>& v, const clc::Vec3f& start, const clc:
   v.push_back({end.x, end.y, end.z, r, g, b});
 }
 
-void appendLidarTriad(std::vector<GizmoVertex>& v, float axis_len, const clc::Mat4f& pose) {
+void appendPoseTriad(std::vector<GizmoVertex>& v, float axis_len, const clc::Mat4f& pose) {
   const clc::Vec3f o = clc::translation(pose);
   appendAxis(v, o, clc::rotationColumn(pose, 0), axis_len, 1.f, 0.2f, 0.2f);
   appendAxis(v, o, clc::rotationColumn(pose, 1), axis_len, 0.2f, 1.f, 0.2f);
   appendAxis(v, o, clc::rotationColumn(pose, 2), axis_len, 0.3f, 0.4f, 1.f);
 }
 
-void appendCameraFrustum(std::vector<GizmoVertex>& v, const clc::Mat4f& pose, const CameraFrustumParams& frustum) {
+void appendCameraFrustum(std::vector<GizmoVertex>& v, const clc::Mat4f& pose,
+                         const CameraFrustumParams& frustum, const clc::Vec3f& color) {
   if (!frustum.valid || frustum.fx <= 0.f || frustum.fy <= 0.f || frustum.depth_m <= 0.f) {
     return;
   }
@@ -97,15 +98,14 @@ void appendCameraFrustum(std::vector<GizmoVertex>& v, const clc::Mat4f& pose, co
   const clc::Vec3f p10 = clc::transformPoint(pose, corner_cam(w, 0.f));
   const clc::Vec3f p11 = clc::transformPoint(pose, corner_cam(w, h));
   const clc::Vec3f p01 = clc::transformPoint(pose, corner_cam(0.f, h));
-  constexpr float kW = 1.f;
-  appendLine(v, o, p00, kW, kW, kW);
-  appendLine(v, o, p10, kW, kW, kW);
-  appendLine(v, o, p11, kW, kW, kW);
-  appendLine(v, o, p01, kW, kW, kW);
-  appendLine(v, p00, p10, kW, kW, kW);
-  appendLine(v, p10, p11, kW, kW, kW);
-  appendLine(v, p11, p01, kW, kW, kW);
-  appendLine(v, p01, p00, kW, kW, kW);
+  appendLine(v, o, p00, color.x, color.y, color.z);
+  appendLine(v, o, p10, color.x, color.y, color.z);
+  appendLine(v, o, p11, color.x, color.y, color.z);
+  appendLine(v, o, p01, color.x, color.y, color.z);
+  appendLine(v, p00, p10, color.x, color.y, color.z);
+  appendLine(v, p10, p11, color.x, color.y, color.z);
+  appendLine(v, p11, p01, color.x, color.y, color.z);
+  appendLine(v, p01, p00, color.x, color.y, color.z);
 }
 
 }  // namespace
@@ -527,21 +527,25 @@ void PointCloudRenderer::uploadSceneOverlays(const PoseGizmo& gizmo) {
   }
   std::vector<GizmoVertex> verts;
   if (scene_overlays_.lidar_triad) {
-    appendLidarTriad(verts, 1.f, scene_overlays_.lidar_pose);
+    appendPoseTriad(verts, 1.f, scene_overlays_.lidar_pose);
   }
-  const bool draw_camera_frame =
-      scene_overlays_.camera_triad || scene_overlays_.frustum.valid;
-  if (draw_camera_frame) {
-    const clc::Mat4f pose = gizmo.pose();
-    const clc::Vec3f o = clc::translation(pose);
-    const float axis_len = gizmo.clipScale();
-    if (scene_overlays_.camera_triad) {
-      appendAxis(verts, o, clc::rotationColumn(pose, 0), axis_len, 1.f, 0.2f, 0.2f);
-      appendAxis(verts, o, clc::rotationColumn(pose, 1), axis_len, 0.2f, 1.f, 0.2f);
-      appendAxis(verts, o, clc::rotationColumn(pose, 2), axis_len, 0.3f, 0.4f, 1.f);
-    }
-    if (scene_overlays_.frustum.valid) {
-      appendCameraFrustum(verts, pose, scene_overlays_.frustum);
+  if (scene_overlays_.camera_triad) {
+    appendPoseTriad(verts, gizmo.clipScale(), gizmo.pose());
+  }
+
+  constexpr clc::Vec3f white{1.f, 1.f, 1.f};
+  constexpr clc::Vec3f amber{1.f, 0.7f, 0.2f};
+  if (scene_overlays_.camera_frustums.empty()) {
+    appendCameraFrustum(verts, gizmo.pose(), scene_overlays_.frustum, white);
+  } else {
+    // Draw the active frustum last so its color is visible on shared edges.
+    for (const bool active : {false, true}) {
+      for (const auto& frustum : scene_overlays_.camera_frustums) {
+        if (frustum.active == active) {
+          appendCameraFrustum(verts, frustum.cloud_from_camera, frustum.intrinsics,
+                              active ? amber : white);
+        }
+      }
     }
   }
   if (verts.empty()) {

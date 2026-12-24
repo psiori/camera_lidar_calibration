@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 #include <clc/linalg.hpp>
 
@@ -86,6 +87,8 @@ class PointCloudItem : public QQuickRhiItem {
   /// Pinhole frustum from intrinsics; pass valid=false to hide the frustum.
   Q_INVOKABLE void setCameraFrustumIntrinsics(bool valid, double fx, double fy, double cx, double cy,
                                               double image_width, double image_height, double depth_meters);
+  /// Replace the posed frustums for the shared recording cloud.
+  void setCameraFrustums(std::vector<PosedCameraFrustum> frustums);
   /// Toggle RGB axis triads (camera pose and lidar origin) independently of the frustum.
   Q_INVOKABLE void setSceneOverlayTriads(bool camera_triad, bool lidar_triad);
   Q_INVOKABLE void setLidarPoseMatrix(const QVariantList& values);

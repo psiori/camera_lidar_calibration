@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <utility>
 
 #include <QKeyEvent>
 #include <QLoggingCategory>
@@ -448,6 +449,11 @@ void PointCloudItem::setCameraFrustumIntrinsics(bool valid, double fx, double fy
   scene_overlays_.frustum.image_width = static_cast<float>(image_width);
   scene_overlays_.frustum.image_height = static_cast<float>(image_height);
   scene_overlays_.frustum.depth_m = static_cast<float>(depth_meters);
+  update();
+}
+
+void PointCloudItem::setCameraFrustums(std::vector<PosedCameraFrustum> frustums) {
+  scene_overlays_.camera_frustums = std::move(frustums);
   update();
 }
 

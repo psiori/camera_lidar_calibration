@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include <clc/linalg.hpp>
 
 namespace psiviz {
@@ -17,12 +19,20 @@ struct CameraFrustumParams {
   float depth_m{1.f};
 };
 
+/// Camera frustum at a fixed pose in the point cloud frame.
+struct PosedCameraFrustum {
+  CameraFrustumParams intrinsics;
+  clc::Mat4f cloud_from_camera{clc::Mat4f::identity()};
+  bool active{false};
+};
+
 /// Non-interactive calibration overlays composited with the point cloud.
 struct CalibrationSceneOverlayState {
   bool camera_triad{false};
   bool lidar_triad{false};
   clc::Mat4f lidar_pose{clc::Mat4f::identity()};
   CameraFrustumParams frustum{};
+  std::vector<PosedCameraFrustum> camera_frustums;
 };
 
 }  // namespace psiviz

@@ -14,6 +14,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QPointF>
+#include <QSize>
 #include <QString>
 #include <QVariant>
 #include <QTimer>
@@ -634,6 +635,12 @@ private:
   std::string viewer_recording_id_;
   clc::Mat4d viewer_world_from_lidar_ = clc::Mat4d::identity();
   bool viewer_recording_pose_valid_ = false;
+  struct LinkedFrustumImage {
+    std::string dataset_id;
+    clc::Mat4d cloud_from_lidar;
+    QSize image_size;
+  };
+  std::vector<LinkedFrustumImage> linked_frustum_images_;
   struct LinkedProjectionCache;
   struct LinkedImageFile {
     QString path;

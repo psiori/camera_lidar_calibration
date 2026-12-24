@@ -44,7 +44,7 @@ class PointCloudRenderer {
   /// When true, `point_id` is set (1-based index; 0 means no hit).
   [[nodiscard]] bool tryConsumePickResult(std::uint64_t request_id, std::uint32_t& point_id);
   void setSphereMarkers(const std::vector<SphereMarker>& markers);
-  /// Lidar triad and camera frustum lines (camera pose comes from @p gizmo).
+  /// LiDAR and camera triads, plus a gizmo frustum or multiple posed frustums.
   void setCalibrationSceneOverlays(const CalibrationSceneOverlayState& state);
   /// Draw point cloud, pick pass if needed, scene overlays, and sphere markers.
   void render(QRhiCommandBuffer* cb, const TrackballCamera& camera, const PoseGizmo& gizmo, QRhiRenderTarget* rt,

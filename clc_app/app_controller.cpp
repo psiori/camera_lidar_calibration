@@ -284,6 +284,7 @@ struct AppController::LinkedProjectionCache {
     QVector<float> rgb;
     std::vector<std::uint8_t> assigned;
     QStringList errors;
+    std::vector<LinkedFrustumImage> frustum_images;
   };
 
   Result project(const Request& request, const std::atomic<bool>& cancelled);
@@ -300,7 +301,8 @@ AppController::LinkedProjectionCache::Result AppController::LinkedProjectionCach
 
   Result result;
   struct Source {
-    QString id;
+    const clc::DatasetEntry* dataset;
+    clc::Mat4d cloud_from_lidar;
     clc::Mat4d camera_from_cloud;
   };
   std::vector<Source> sources;
@@ -316,7 +318,8 @@ AppController::LinkedProjectionCache::Result AppController::LinkedProjectionCach
       continue;
     }
     requested_files.push_back(request.files[i]);
-    sources.push_back({id, clc::multiply(request.camera_from_lidar, clc::inverseRigid(world_from_lidar))});
+    sources.push_back({&dataset, world_from_lidar,
+                       clc::multiply(request.camera_from_lidar, clc::inverseRigid(world_from_lidar))});
   }
 
   const bool reuse = image_revision == request.image_revision && files == requested_files &&
@@ -347,6 +350,11 @@ AppController::LinkedProjectionCache::Result AppController::LinkedProjectionCach
   }
 
   std::vector<clc::PreparedProjectionImage> batch;
+  const auto add_image = [&](const Source& source, const cv::Mat& image) {
+    batch.emplace_back(camera, image, source.camera_from_cloud);
+    result.frustum_images.push_back({source.dataset->id, source.cloud_from_lidar,
+                                     QSize(image.cols, image.rows)});
+  };
   const auto project_batch = [&] {
     if (batch.empty()) return;
     for (std::size_t first = 0; first < points.size() && !cancelled.load(); first += point_chunk) {
@@ -358,7 +366,7 @@ AppController::LinkedProjectionCache::Result AppController::LinkedProjectionCach
   if (reuse) {
     for (std::size_t i = 0; i < sources.size(); ++i) {
       if (cancelled.load()) return {};
-      batch.emplace_back(camera, images[i], sources[i].camera_from_cloud);
+      add_image(sources[i], images[i]);
     }
     project_batch();
   } else {
@@ -414,13 +422,14 @@ AppController::LinkedProjectionCache::Result AppController::LinkedProjectionCach
         }
       }
       if (image.empty()) {
-        result.errors << QStringLiteral("%1: cannot read image %2").arg(sources[i].id, file.path);
+        result.errors << QStringLiteral("%1: cannot read image %2")
+                             .arg(QString::fromStdString(sources[i].dataset->id), file.path);
         continue;
       }
       const std::size_t bytes = image.step[0] * image.rows;
       if (bytes > image_budget - batch_bytes) flush();
       if (cancelled.load()) return {};
-      batch.emplace_back(camera, image, sources[i].camera_from_cloud);
+      add_image(sources[i], image);
       batch_bytes += bytes;
       if (cacheable) cache_candidates.push_back(image);
       if ((!png_bytes && sources.size() > 1) || bytes > image_budget) flush();
@@ -2884,6 +2893,7 @@ void AppController::reprojectViewerCameraRgb(bool geometry_changed) {
   if (usesLinkedProjection()) {
     queueLinkedProjection();
     if (geometry_changed) uploadViewerCloudBuffers(true);
+    refreshViewerAnnotationState();
     return;
   }
   cancelLinkedProjection();
@@ -2943,10 +2953,12 @@ bool AppController::refreshLinkedImageFiles(const QString& changed_path) {
       (previous != linked_image_files_.end() && current != files.end() && !(*previous == *current));
 
   linked_image_files_ = std::move(files);
+  linked_frustum_images_.clear();
   ++linked_image_revision_;
   updateLinkedImageWatches();
   if (active_image_changed) pending_linked_preview_path_ = active_path;
   scheduleLinkedProjection();
+  refreshViewerAnnotationState();
   return true;
 }
 
@@ -2983,6 +2995,7 @@ void AppController::scheduleLinkedProjection() {
 void AppController::cancelLinkedProjection() {
   ++linked_projection_generation_;
   linked_projection_pending_ = false;
+  linked_frustum_images_.clear();
   pending_linked_preview_path_.clear();
   linked_projection_debounce_.stop();
   linked_projection_cancelled_ = true;
@@ -3056,7 +3069,9 @@ void AppController::startLinkedProjection() {
         result.rgb.fill(0.f, viewer_positions_.size());
       }
       viewer_rgb_ = std::move(result.rgb);
+      linked_frustum_images_ = std::move(result.frustum_images);
       uploadViewerCloudBuffers(false);
+      refreshViewerAnnotationState();
       if (preview_changed) emit cameraPreviewChanged();
       if (!result.errors.empty()) {
         const auto message = result.errors.join(QStringLiteral(" | "));
@@ -4464,8 +4479,10 @@ void AppController::refreshViewerAnnotationState() {
   const bool has_cloud = item->hasPointCloudContent();
   const bool dataset_loaded = !session_.calibration_datasets.empty() &&
                               active_calibration_dataset_index_ >= 0;
+  const bool linked = usesLinkedProjection();
   const bool show_lidar_triad =
-      main_work_tab_ != 3 && has_cloud && dataset_loaded;
+      main_work_tab_ != 3 && has_cloud && dataset_loaded &&
+      (!linked || viewer_recording_pose_valid_);
   const bool has_extrinsic = clc::session_extrinsic_available(session_);
   const bool show_camera_triad = show_lidar_triad && has_extrinsic;
 
@@ -4481,8 +4498,9 @@ void AppController::refreshViewerAnnotationState() {
   double cy = 0.;
   double img_w = 0.;
   double img_h = 0.;
-  if (has_extrinsic && (align_tab || datasets_tab) && has_cloud && dataset_loaded &&
-      session_.camera.intrinsics.size() >= 4 && !projection_image_.empty()) {
+  const bool show_frustum = has_extrinsic && (align_tab || datasets_tab) && has_cloud &&
+                            dataset_loaded && session_.camera.intrinsics.size() >= 4;
+  if (!linked && show_frustum && !projection_image_.empty()) {
     fx = session_.camera.intrinsics[0];
     fy = session_.camera.intrinsics[1];
     cx = session_.camera.intrinsics[2];
@@ -4491,7 +4509,27 @@ void AppController::refreshViewerAnnotationState() {
     img_h = static_cast<double>(projection_image_.rows);
     frustum_valid = fx > 0. && fy > 0. && img_w > 0. && img_h > 0.;
   }
-  item->setCameraFrustumIntrinsics(frustum_valid, fx, fy, cx, cy, img_w, img_h, 2.0);
+  constexpr float frustum_depth_m = 2.f;
+  item->setCameraFrustumIntrinsics(frustum_valid, fx, fy, cx, cy, img_w, img_h, frustum_depth_m);
+
+  std::vector<psiviz::PosedCameraFrustum> frustums;
+  if (linked && show_frustum) {
+    const auto& intrinsics = session_.camera.intrinsics;
+    const auto& active_id = activeDatasetEntry().id;
+    const auto lidar_from_camera = clc::inverseRigid(session_.T_camera_lidar);
+    frustums.reserve(linked_frustum_images_.size());
+    for (const auto& image : linked_frustum_images_) {
+      const psiviz::CameraFrustumParams params{
+          intrinsics[0] > 0. && intrinsics[1] > 0.,
+          static_cast<float>(intrinsics[0]), static_cast<float>(intrinsics[1]),
+          static_cast<float>(intrinsics[2]), static_cast<float>(intrinsics[3]),
+          static_cast<float>(image.image_size.width()), static_cast<float>(image.image_size.height()),
+          frustum_depth_m};
+      frustums.push_back({params, mat4dToMat4f(clc::multiply(image.cloud_from_lidar, lidar_from_camera)),
+                          image.dataset_id == active_id});
+    }
+  }
+  item->setCameraFrustums(std::move(frustums));
 }
 
 /// Show the first readable scan when the active dataset has no fused cloud yet.
@@ -4591,6 +4629,7 @@ void AppController::loadActiveDatasetCloudToViewer() {
       setStatus(QStringLiteral("The fused recording cloud is empty"));
       return;
     }
+    if (viewer_recording_id_ != recording->id) linked_frustum_images_.clear();
     fused_cloud_ = *cloud;
     viewer_recording_id_ = recording->id;
     viewer_recording_pose_valid_ = pose_valid;
@@ -4971,8 +5010,12 @@ void AppController::setViewer(QObject *viewer) {
   refreshViewerAnnotationState();
   applySessionToViewer();
   if (!viewer_positions_.isEmpty()) {
-    if (usesLinkedProjection()) uploadViewerCloudBuffers(true);
-    else reprojectViewerCameraRgb(true);
+    if (usesLinkedProjection()) {
+      uploadViewerCloudBuffers(true);
+      refreshViewerAnnotationState();
+    } else {
+      reprojectViewerCameraRgb(true);
+    }
   } else if (!fused_cloud_.points.empty()) {
     uploadFusedCloudToViewer();
   } else if (preview_upload_pending_ ||
@@ -6002,6 +6045,7 @@ void AppController::runFusion() {
                 return;
               }
             }
+            if (viewer_recording_id_ == fusion_recording_id) linked_frustum_images_.clear();
             recording->scan_poses = std::move(poses);
             recording->fused_cloud_path = path;
             recording->fusion_complete = true;
