@@ -15,6 +15,7 @@
 #include <QMouseEvent>
 #include <QPointer>
 #include <QQuickWindow>
+#include <QThread>
 #include <QWheelEvent>
 #include <rhi/qrhi.h>
 
@@ -50,6 +51,13 @@ class PointCloudRendererItem : public QQuickRhiItemRenderer {
     {
       std::lock_guard lock(cloud_item->cloud_mutex_);
       const auto& item_cloud = cloud_item->pending_cloud_;
+      if (geometry_revision_ != cloud_item->geometry_revision_) {
+        geometry_revision_ = cloud_item->geometry_revision_;
+        pick_ready_ = false;
+        pick_pending_resolve_ = false;
+        if (renderer_) renderer_->discardPicks();
+      }
+      has_cloud_ = item_cloud.point_count > 0;
       const bool gpu_missing =
           renderer_ && item_cloud.point_count > 0 && (!renderer_->pipelineReady() || renderer_->pointCount() == 0);
       const bool needs_upload = cloud_item->cloud_dirty_ ||
@@ -86,7 +94,7 @@ class PointCloudRendererItem : public QQuickRhiItemRenderer {
 
     pick_x_ = cloud_item->pick_x_;
     pick_y_ = cloud_item->pick_y_;
-    do_pick_ = cloud_item->do_pick_;
+    do_pick_ = has_cloud_ && cloud_item->do_pick_;
     cloud_item->do_pick_ = false;
     fly_to_ = cloud_item->fly_to_;
     cloud_item->fly_to_ = false;
@@ -200,7 +208,13 @@ class PointCloudRendererItem : public QQuickRhiItemRenderer {
                  .arg(last_pick_y_)
                  .arg(last_picked_point_id_);
       if (pick_resolve_emit_signal_) {
-        emit item->pointPicked(static_cast<double>(p.x), static_cast<double>(p.y), static_cast<double>(p.z));
+        QMetaObject::invokeMethod(item, [item, point = p, revision = geometry_revision_] {
+          {
+            std::lock_guard lock(item->cloud_mutex_);
+            if (item->geometry_revision_ != revision) return;
+          }
+          emit item->pointPicked(point.x, point.y, point.z);
+        }, Qt::QueuedConnection);
       }
     } else {
       qCInfo(psivizPickLog).noquote() << QStringLiteral("pick failed pixel=(%1,%2) pointId=%3")
@@ -216,6 +230,8 @@ class PointCloudRendererItem : public QQuickRhiItemRenderer {
   TrackballCamera camera_;
   PoseGizmo gizmo_;
   bool upload_pending_{false};
+  std::uint64_t geometry_revision_{0};
+  bool has_cloud_{false};
   std::uint64_t last_uploaded_revision_{0};
   std::uint64_t pending_upload_revision_{0};
   float blend_weight_{0.f};
@@ -496,15 +512,14 @@ std::uint64_t PointCloudItem::pointCloudPointCount() const {
 
 void PointCloudItem::setPointCloudData(const QVector<float>& positions, const QVector<float>& scalars,
                                        const QVector<float>& rgb) {
-  if (positions.isEmpty()) {
-    return;
-  }
   const auto count = static_cast<std::uint64_t>(positions.size() / 3);
   PointCloudData data;
   data.point_count = count;
-  data.positions.assign(positions.begin(), positions.end());
-  data.scalars.assign(scalars.begin(), scalars.end());
-  data.rgb.assign(rgb.begin(), rgb.end());
+  if (count > 0) {
+    data.positions.assign(positions.begin(), positions.end());
+    data.scalars.assign(scalars.begin(), scalars.end());
+    data.rgb.assign(rgb.begin(), rgb.end());
+  }
   if (data.scalars.size() < count) {
     data.scalars.resize(count, 0.f);
   }
@@ -527,18 +542,21 @@ void PointCloudItem::setPointCloudData(const QVector<float>& positions, const QV
     bounds_max.y = std::max(bounds_max.y, y);
     bounds_max.z = std::max(bounds_max.z, z);
   }
-  if (bounds_min.x <= bounds_max.x) {
-    content_bounds_min_ = bounds_min;
-    content_bounds_max_ = bounds_max;
-    content_bounds_valid_ = true;
-  }
   {
     std::lock_guard lock(cloud_mutex_);
+    content_bounds_valid_ = bounds_min.x <= bounds_max.x;
+    content_bounds_min_ = bounds_min;
+    content_bounds_max_ = bounds_max;
     pending_cloud_ = std::move(data);
     cloud_dirty_ = true;
     ++cloud_revision_;
+    ++geometry_revision_;
   }
-  update();
+  if (thread() == QThread::currentThread()) {
+    update();
+  } else {
+    QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
+  }
 }
 
 void PointCloudItem::updatePointCloudScalarsAndColors(const QVector<float>& scalars, const QVector<float>& rgb) {
@@ -573,6 +591,7 @@ void PointCloudItem::requestPickAt(int x, int y) {
 }
 
 void PointCloudItem::frameCameraToContent() {
+  std::lock_guard lock(cloud_mutex_);
   if (!content_bounds_valid_) {
     return;
   }

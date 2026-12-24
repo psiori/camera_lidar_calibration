@@ -70,7 +70,7 @@ class PointCloudItem : public QQuickRhiItem {
   [[nodiscard]] bool hasPointCloudContent() const;
   [[nodiscard]] std::uint64_t pointCloudPointCount() const;
 
-  /// Replace full cloud buffers and mark GPU upload dirty.
+  /// Replace the cloud. An empty positions buffer clears the cloud.
   Q_INVOKABLE void setPointCloudData(const QVector<float>& positions, const QVector<float>& scalars,
                                      const QVector<float>& rgb);
   /// Updates scalar/RGB buffers only; keeps camera and positions unchanged.
@@ -160,7 +160,8 @@ class PointCloudItem : public QQuickRhiItem {
   bool markers_dirty_{false};
   PointCloudData pending_cloud_;
   bool cloud_dirty_{false};
-  std::uint64_t cloud_revision_{0};    /// Bumped on each full cloud upload.
+  std::uint64_t cloud_revision_{0};
+  std::uint64_t geometry_revision_{0};
   bool content_bounds_valid_{false};
   clc::Vec3f content_bounds_min_{0.f, 0.f, 0.f};
   clc::Vec3f content_bounds_max_{0.f, 0.f, 0.f};

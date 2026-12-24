@@ -210,6 +210,14 @@ std::uint64_t PointCloudRenderer::requestPick(int x, int y, float dpr, float poi
   return req.request_id;
 }
 
+void PointCloudRenderer::discardPicks() {
+  first_valid_request_id_ = next_request_id_;
+  completed_picks_.clear();
+  queued_request_.reset();
+  active_request_.reset();
+  pick_pass_scheduled_ = false;
+}
+
 void PointCloudRenderer::pollPickReadback() {
   if (!rhi_resources_) {
     return;
@@ -224,7 +232,9 @@ void PointCloudRenderer::pollPickReadback() {
     point_id = DepthPicker::selectPointIdFromRgbaPatch(pixels, rb.patch_w, rb.patch_h, rb.patch_center_x,
                                                        rb.patch_center_y, rb.flip_framebuffer_y);
   }
-  completed_picks_.push_back({rb.request_id, point_id});
+  if (rb.request_id >= first_valid_request_id_) {
+    completed_picks_.push_back({rb.request_id, point_id});
+  }
 
   rb.in_flight = false;
   rb.completed = false;
@@ -570,6 +580,10 @@ void PointCloudRenderer::uploadPointCloud(const PointCloudData& data, QRhiRender
   preview_point_count_ = 0;
   if (!rhi_ || data.point_count == 0) {
     point_count_ = 0;
+    if (rhi_resources_) {
+      rhi_resources_->vertex_buffer.reset();
+      rhi_resources_->preview_vertex_buffer.reset();
+    }
     return;
   }
   ensurePipeline(rt);
@@ -712,7 +726,7 @@ void PointCloudRenderer::render(QRhiCommandBuffer* cb, const TrackballCamera& ca
     return;
   }
   pollPickReadback();
-  ensurePipeline(rt);
+  if (point_count_ > 0) ensurePipeline(rt);
   ensureGizmoPipeline(rt);
   ensureShapePipeline(rt);
   uploadSphereMarkers();

@@ -7,6 +7,9 @@ Item {
 
     /// Image URL (e.g. file:// path).
     property url source
+    property bool asynchronousLoading: false
+    property bool cacheImage: true
+    readonly property bool imageReady: photo.status === Image.Ready
 
     /// When false, wheel zoom and drag pan are disabled.
     property bool navigationEnabled: true
@@ -176,6 +179,9 @@ Item {
     Image {
         id: photo
         source: root.source
+        asynchronous: root.asynchronousLoading
+        cache: root.cacheImage
+        visible: root.imageReady
         fillMode: Image.PreserveAspectFit
         width: sourceSize.width > 0 ? sourceSize.width * root.displayScale : 0
         height: sourceSize.height > 0 ? sourceSize.height * root.displayScale : 0

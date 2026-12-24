@@ -43,6 +43,7 @@ class PointCloudRenderer {
   [[nodiscard]] std::uint64_t requestPick(int x, int y, float dpr, float point_size);
   /// When true, `point_id` is set (1-based index; 0 means no hit).
   [[nodiscard]] bool tryConsumePickResult(std::uint64_t request_id, std::uint32_t& point_id);
+  void discardPicks();
   void setSphereMarkers(const std::vector<SphereMarker>& markers);
   /// LiDAR and camera triads, plus a gizmo frustum or multiple posed frustums.
   void setCalibrationSceneOverlays(const CalibrationSceneOverlayState& state);
@@ -86,6 +87,7 @@ class PointCloudRenderer {
   bool pipeline_ready_{false};
   bool pick_pass_scheduled_{false};
   std::uint64_t next_request_id_{1};
+  std::uint64_t first_valid_request_id_{1};
   std::optional<PickRequest> active_request_;
   std::optional<PickRequest> queued_request_;
   std::vector<std::pair<std::uint64_t, std::uint32_t>> completed_picks_;

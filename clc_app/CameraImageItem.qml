@@ -9,9 +9,11 @@ Item {
     ZoomableImageView {
         id: viewport
         anchors.fill: parent
-        source: controller.imagePath.length > 0 ? ("file://" + controller.imagePath) : ""
-        navigationEnabled: controller.mainWorkTab === 1
-        clickEnabled: controller.pickingAllowed && controller.mainWorkTab === 1
+        source: controller.cameraPreviewSource
+        asynchronousLoading: true
+        cacheImage: false
+        navigationEnabled: imageReady && controller.mainWorkTab === 1
+        clickEnabled: imageReady && controller.pickingAllowed && controller.mainWorkTab === 1
         showReticle: true
         onImageClicked: (u, v) => controller.pickImageCorrespondence(u, v)
     }
@@ -20,7 +22,8 @@ Item {
         model: controller.correspondenceTable
         delegate: Item {
             required property var modelData
-            visible: modelData.editable && (!modelData.pendingPick || modelData.pendingKind === "image")
+            visible: viewport.imageReady && modelData.editable
+                && (!modelData.pendingPick || modelData.pendingKind === "image")
             readonly property real sx: viewport.imageDisplayWidth > 0 && viewport.nativeSourceSize.width > 0
                 ? viewport.imageDisplayWidth / viewport.nativeSourceSize.width : 1
             readonly property real sy: viewport.imageDisplayHeight > 0 && viewport.nativeSourceSize.height > 0

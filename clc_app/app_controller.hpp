@@ -18,6 +18,7 @@
 #include <QString>
 #include <QVariant>
 #include <QTimer>
+#include <QUrl>
 #include <QVector>
 
 #include <glim_cloud_fusion/fusion.hpp>
@@ -209,6 +210,7 @@ class AppController : public QObject {
   Q_PROPERTY(bool pickingAllowed READ pickingAllowed NOTIFY calibrationDatasetsChanged)
   /// Scaled camera image for the correspondence / preview pane.
   Q_PROPERTY(QImage cameraPreviewImage READ cameraPreviewImage NOTIFY cameraPreviewChanged)
+  Q_PROPERTY(QUrl cameraPreviewSource READ cameraPreviewSource NOTIFY cameraPreviewSourceChanged)
 
 public:
   explicit AppController(QObject* parent = nullptr);
@@ -331,6 +333,7 @@ public:
     return dataset.recording_id.empty() || calibrationDatasetHasUsableCloud(active_calibration_dataset_index_);
   }
   QImage cameraPreviewImage() const { return camera_preview_; }
+  QUrl cameraPreviewSource() const;
 
   // --- Property setters invoked from QML bindings ---
   void setScanDuration(double seconds);
@@ -494,6 +497,7 @@ signals:
   void initialAlignmentMethodChanged();
   void correspondencesChanged();
   void cameraPreviewChanged();
+  void cameraPreviewSourceChanged();
 
   // --- Slots: C++ connections from psiviz viewer and QTimer debouncers ---
 private slots:
@@ -523,7 +527,8 @@ private:
   void uploadPreviewScanToViewer(bool preserve_view_state = false);
   /// First readable scan for the active catalog when no fused cloud is available.
   void uploadActiveDatasetPreviewScanToViewer();
-  void uploadDenseCloudToViewer(const glim_cloud_fusion::DensePointCloud& cloud, bool preserve_view_state = false);
+  void uploadDenseCloudToViewer(const glim_cloud_fusion::DensePointCloud& cloud, bool preserve_view_state,
+                                bool geometry_changed = true);
   void uploadLidarScanToViewer(const clc::PointXYZITCloud& cloud, bool preserve_view_state = false);
   void refreshPreviewCloudFromMask(bool preserve_view_state = true);  /// Reload scan after mask edits.
   void refreshCameraPreview();           /// Load and scale the active dataset camera image for QML.
@@ -633,6 +638,7 @@ private:
   QVector<float> viewer_scalars_;                         /// Per-point scalar channel for colormap.
   QVector<float> viewer_rgb_;                             /// Per-point camera RGB for blending.
   std::string viewer_recording_id_;
+  std::weak_ptr<glim_cloud_fusion::DensePointCloud> viewer_recording_cloud_;
   clc::Mat4d viewer_world_from_lidar_ = clc::Mat4d::identity();
   bool viewer_recording_pose_valid_ = false;
   struct LinkedFrustumImage {
@@ -654,6 +660,7 @@ private:
   std::unique_ptr<LinkedProjectionCache> linked_projection_cache_;
   std::vector<LinkedImageFile> linked_image_files_;
   QFileSystemWatcher linked_image_watcher_;
+  QTimer linked_image_poll_;
   std::uint64_t linked_image_revision_ = 0;
   QTimer linked_projection_debounce_;
   std::thread linked_projection_worker_;
@@ -705,6 +712,7 @@ private:
   std::optional<clc::Vec3d> pending_correspondence_3d_;   /// Lidar pick waiting for image click.
   std::optional<std::pair<double, double>> pending_correspondence_2d_;  /// Image click waiting for 3D.
   QImage camera_preview_;                                 /// Thumbnail of active dataset image.
+  std::uint64_t camera_preview_revision_ = 0;
   QString pending_linked_preview_path_;                   /// Active preview to reload with the next linked projection.
   bool automatic_alignment_running_{false};
   std::atomic<bool> worker_running_{false};                 /// Fusion or alignment thread active.
