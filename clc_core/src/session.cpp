@@ -632,6 +632,8 @@ bool save_session(const std::string& path, const SessionData& session_in) {
   j["global_mask"]["path"] = session.global_mask.path;
   j["global_mask"]["width"] = session.global_mask.width;
   j["global_mask"]["height"] = session.global_mask.height;
+  j["global_mask"]["min_range"] = session.global_mask.min_range;
+  j["global_mask"]["max_range"] = session.global_mask.max_range;
   j["global_mask"]["keep_inside"] = session.global_mask.keep_inside;
   j["global_mask"]["ops"] = nlohmann::json::array();
   for (const MaskPolygonOp& op : session.global_mask.ops) {
@@ -640,7 +642,8 @@ bool save_session(const std::string& path, const SessionData& session_in) {
   j["scan_masks"] = nlohmann::json::array();
   for (const auto& mask : session.scan_masks) {
     nlohmann::json item = {{"path", mask.path}, {"width", mask.width}, {"height", mask.height},
-                           {"keep_inside", mask.keep_inside}, {"ops", nlohmann::json::array()}};
+                           {"keep_inside", mask.keep_inside}, {"min_range", mask.min_range},
+                           {"max_range", mask.max_range}, {"ops", nlohmann::json::array()}};
     for (const auto& op : mask.ops) item["ops"].push_back(mask_polygon_op_to_json(op));
     j["scan_masks"].push_back(std::move(item));
   }
@@ -752,6 +755,8 @@ bool load_session(const std::string& path, SessionData& session, std::string& er
       parsed.global_mask.path = gm.value("path", "");
       parsed.global_mask.width = gm.value("width", 0);
       parsed.global_mask.height = gm.value("height", 0);
+      parsed.global_mask.min_range = gm.value("min_range", 0.0);
+      parsed.global_mask.max_range = gm.value("max_range", 0.0);
       parsed.global_mask.keep_inside = gm.value("keep_inside", false);
       parsed.global_mask.ops.clear();
       if (gm.contains("ops")) {
@@ -781,6 +786,8 @@ bool load_session(const std::string& path, SessionData& session, std::string& er
         mask.path = item.value("path", "");
         mask.width = item.value("width", 0);
         mask.height = item.value("height", 0);
+        mask.min_range = item.value("min_range", 0.0);
+        mask.max_range = item.value("max_range", 0.0);
         mask.keep_inside = item.value("keep_inside", false);
         if (item.contains("ops")) {
           if (!item["ops"].is_array()) { error = "scan mask ops must be an array"; return false; }

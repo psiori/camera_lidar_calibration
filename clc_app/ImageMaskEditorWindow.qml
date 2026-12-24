@@ -68,6 +68,15 @@ Window {
                     imageView.clearPendingPolygon()
                 }
             }
+            Button {
+                text: qsTr("OK")
+                onClicked: {
+                    if (!imageView.drawing && !controller.imageMaskPolygonPending) {
+                        controller.confirmImageMask()
+                        imageMaskWindow.close()
+                    }
+                }
+            }
         }
 
         RangeImageItem {

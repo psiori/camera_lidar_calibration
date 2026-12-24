@@ -55,6 +55,8 @@ glim_cloud_fusion::LidarScan to_lidar_scan(const PointXYZITCloud& cloud, double 
 glim_cloud_fusion::LidarScan to_lidar_scan_masked(
   const PointXYZITCloud& cloud,
   const std::vector<std::uint8_t>& mask_pixels,
-  double stamp = 0.0);
+  double stamp = 0.0,
+  double min_range = 0.0,
+  double max_range = 0.0);
 
 }  // namespace clc

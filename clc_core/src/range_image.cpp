@@ -142,12 +142,28 @@ glim_cloud_fusion::LidarScan to_lidar_scan(const PointXYZITCloud& cloud, double 
 glim_cloud_fusion::LidarScan to_lidar_scan_masked(
   const PointXYZITCloud& cloud,
   const std::vector<std::uint8_t>& mask_pixels,
-  double stamp) {
+  double stamp,
+  double min_range,
+  double max_range) {
   auto scan = to_lidar_scan(cloud, stamp);
   const std::size_t expected =
     static_cast<std::size_t>(cloud.width) * static_cast<std::size_t>(cloud.height);
   if (!mask_pixels.empty() && mask_pixels.size() == expected) {
     apply_mask_to_scan(scan, mask_pixels);
+  }
+  if ((min_range > 0.0 || max_range > 0.0) && scan.keep.size() != scan.points.size()) {
+    scan.keep.assign(scan.points.size(), true);
+  }
+  for (std::size_t i = 0; i < scan.points.size(); ++i) {
+    const auto& point = scan.points[i];
+    const double range = std::sqrt(static_cast<double>(point.x()) * point.x() +
+                                   static_cast<double>(point.y()) * point.y() +
+                                   static_cast<double>(point.z()) * point.z());
+    if (((min_range > 0.0 || max_range > 0.0) && !std::isfinite(range)) ||
+        (min_range > 0.0 && range < min_range) ||
+        (max_range > 0.0 && range > max_range)) {
+      scan.keep[i] = false;
+    }
   }
   return scan;
 }

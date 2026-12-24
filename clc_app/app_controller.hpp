@@ -167,6 +167,11 @@ class AppController : public QObject {
   /// Which calibration dataset drives the range image inside the mask editor.
   Q_PROPERTY(int maskPreviewDatasetIndex READ maskPreviewDatasetIndex WRITE setMaskPreviewDatasetIndex
                  NOTIFY maskPreviewDatasetIndexChanged)
+  Q_PROPERTY(int maskPreviewScanIndex READ maskPreviewScanIndex WRITE setMaskPreviewScanIndex NOTIFY rangeImageChanged)
+  Q_PROPERTY(int maskPreviewScanCount READ maskPreviewScanCount NOTIFY rangeImageChanged)
+  Q_PROPERTY(int maskPreviewRotation READ maskPreviewRotation NOTIFY rangeImageChanged)
+  Q_PROPERTY(double maskMinRange READ maskMinRange WRITE setMaskMinRange NOTIFY maskChanged)
+  Q_PROPERTY(double maskMaxRange READ maskMaxRange WRITE setMaskMaxRange NOTIFY maskChanged)
   /// True when the active catalog is a single PCD (fusion is a no-op passthrough).
   Q_PROPERTY(bool activeDatasetIsSingleScan READ activeDatasetIsSingleScan NOTIFY pcdCatalogChanged)
   /// Default file dialog start paths for Add Dataset (fixed for app lifetime).
@@ -283,6 +288,11 @@ public:
   int imageMaskWidth() const;
   int imageMaskHeight() const;
   int maskPreviewDatasetIndex() const { return mask_preview_dataset_index_; }
+  int maskPreviewScanIndex() const { return mask_preview_scan_index_; }
+  int maskPreviewRotation() const { return mask_preview_rotation_; }
+  double maskMinRange() const { return session_.global_mask.min_range; }
+  double maskMaxRange() const { return session_.global_mask.max_range; }
+  int maskPreviewScanCount() const;
   bool activeDatasetIsSingleScan() const;
   QString addDatasetDefaultImagePath() const;
   QString addDatasetDefaultLidarPath() const;
@@ -379,6 +389,7 @@ public:
   Q_INVOKABLE void applyPendingImageMaskKeep();
   Q_INVOKABLE void applyPendingImageMaskRemove();
   Q_INVOKABLE void discardPendingImageMaskPolygon();
+  Q_INVOKABLE void confirmImageMask();
 #ifdef CLC_APP_TESTING
   Q_INVOKABLE void installSyntheticMaskEditorScan(int native_width, int native_height, double y_stretch);
   Q_INVOKABLE void setReferenceScanSizeForTest(int width, int height);
@@ -423,6 +434,10 @@ public:
   Q_INVOKABLE void deleteCorrespondenceRow(int global_row);
   Q_INVOKABLE void setInitialAlignmentMethod(int method);
   Q_INVOKABLE void setMaskPreviewDatasetIndex(int index);
+  Q_INVOKABLE void setMaskPreviewScanIndex(int index);
+  Q_INVOKABLE void rotateMaskPreview();
+  Q_INVOKABLE void setMaskMinRange(double value);
+  Q_INVOKABLE void setMaskMaxRange(double value);
   /// Called from MaskEditorWindow when shown or closed (modal lifecycle).
   Q_INVOKABLE void setMaskEditorOpen(bool open);
   Q_INVOKABLE void setImageMaskEditorOpen(bool open);
@@ -636,6 +651,8 @@ private:
   int active_calibration_dataset_index_ = 0;
   int active_inspection_dataset_index_ = 0;
   int mask_preview_dataset_index_ = 0;                    /// Range-image source while mask editor is open.
+  int mask_preview_scan_index_ = 0;
+  int mask_preview_rotation_ = 0;
   bool mask_editor_open_ = false;
   bool image_mask_editor_open_ = false;
   bool image_mask_polygon_pending_ = false;

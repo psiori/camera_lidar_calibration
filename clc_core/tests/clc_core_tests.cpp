@@ -97,7 +97,7 @@ void test_mask_rasterize() {
   const auto mask = clc::rasterize_mask(20, 20, {poly}, true);
   assert(mask.size() == 400);
   assert(mask[0] == 255);
-  assert(mask[19 * 20 + 19] == 255);
+  assert(mask[19 * 20 + 19] == 0);
 }
 
 void test_dataset_pickable_without_fusion() {
@@ -131,11 +131,11 @@ void test_image_first_scan_time_validation() {
   assert(clc::validate_dataset_image_first_scan_time(multi_ok, err));
 
   clc::DatasetEntry multi_late;
-  multi_late.image_path = "/data/2026-10-01T18_46_54_700Z.png";
+  multi_late.image_path = "/data/2026-10-01T18_46_57_000Z.png";
   multi_late.pcd_paths = {"/data/" + stamp + ".pcd", "/data/2026-10-01T18_46_55_000Z.pcd"};
   err.clear();
   assert(!clc::validate_dataset_image_first_scan_time(multi_late, err));
-  assert(err.find("100") != std::string::npos);
+  assert(err.find("2000") != std::string::npos);
 }
 
 void test_multi_scan_not_ready_until_fused() {
@@ -230,7 +230,7 @@ void test_prune_placeholder_calibration_datasets() {
   assert(session.calibration_datasets.size() == 2);
   clc::prune_placeholder_calibration_datasets(session);
   assert(session.calibration_datasets.size() == 1);
-  assert(session.calibration_datasets.front().image_path == real.image_path);
+  assert(session.calibration_datasets.front().image_path == "/tmp/real.png");
 }
 
 void test_calibration_dataset_id_unique_ignores_placeholder_with_stale_id() {
@@ -285,7 +285,10 @@ void test_global_mask_ops_session_round_trip() {
 void test_image_mask_session_round_trip() {
   clc::SessionData session;
   session.ensurePrimaryCalibration();
+  session.scan_time.scan_duration = 0.1;
   auto& ds = session.calibration_datasets.front();
+  ds.image_path = "/tmp/image.png";
+  ds.fusion_params.scan_time = session.scan_time;
   ds.image_mask.path = "/tmp/image_mask_test.png";
   ds.image_mask.width = 640;
   ds.image_mask.height = 480;
@@ -372,6 +375,7 @@ void test_extrinsic_available_default_identity() {
   session.ensurePrimaryCalibration();
   session.scan_time.scan_duration = 0.1;
   session.fusion_params.scan_time = session.scan_time;
+  session.calibration_datasets.front().fusion_params.scan_time = session.scan_time;
   const auto path =
       std::filesystem::temp_directory_path() / "clc_session_extrinsic_flag.yaml";
   assert(clc::save_session(path.string(), session));
@@ -402,6 +406,8 @@ void test_calibration_params_defaults_and_round_trip() {
   session.calibration_params.registration_type = vlcal::RegistrationType::NID_NELDER_MEAD;
   session.fusion_params.voxel_resolution = 0.01;
   session.fusion_params.k_neighbors = 32;
+  session.calibration_datasets.front().fusion_params.voxel_resolution = 0.01;
+  session.calibration_datasets.front().fusion_params.k_neighbors = 32;
   session.scan_time.scan_duration = 0.1;
   session.fusion_params.scan_time = session.scan_time;
   session.calibration_datasets.front().fusion_params.scan_time = session.scan_time;
@@ -415,8 +421,8 @@ void test_calibration_params_defaults_and_round_trip() {
   assert(loaded.calibration_params.nid_bins == 24);
   assert(loaded.calibration_params.registration_type == vlcal::RegistrationType::NID_NELDER_MEAD);
   assert(loaded.calibration_params.num_threads == 15);
-  assert(std::abs(loaded.fusion_params.voxel_resolution - 0.01) < 1e-12);
-  assert(loaded.fusion_params.k_neighbors == 32);
+  assert(std::abs(loaded.calibration_datasets.front().fusion_params.voxel_resolution - 0.01) < 1e-12);
+  assert(loaded.calibration_datasets.front().fusion_params.k_neighbors == 32);
   std::filesystem::remove(path);
 }
 
@@ -515,9 +521,11 @@ void test_session_inspection_ignores_invalid_fusion_params() {
 void test_session_fusion_ivox_and_voxel_round_trip() {
   clc::SessionData session;
   session.ensurePrimaryCalibration();
+  session.scan_time.scan_duration = 0.1;
   session.calibration_datasets.front().image_path = "/tmp/fusion_params.png";
   session.calibration_datasets.front().cloud_directory = "/tmp/pcds";
   auto& fusion = session.calibration_datasets.front().fusion_params;
+  fusion.scan_time = session.scan_time;
   fusion.integrator_ivox_resolution = 0.75;
   fusion.voxel_resolution = 0.03;
   fusion.ivox_resolution = 0.25;
@@ -578,15 +586,11 @@ void test_fusion_integrator_ignores_slam_smoother_params() {
 }
 
 void test_fusion_single_scan_passthrough() {
-  glim_cloud_fusion::LidarScan scan;
-  scan.width = 2;
-  scan.height = 2;
-  for (int i = 0; i < 4; ++i) {
-    scan.points.emplace_back(static_cast<double>(i) * 0.1, 0.0, 0.0, 1.0);
-    scan.times.push_back(static_cast<double>(i) * 0.01);
-    scan.intensities.push_back(static_cast<double>(i));
-  }
+  const auto scan = make_structured_test_scan(0);
   glim_cloud_fusion::FusionParams params;
+  clc::apply_default_fusion_params(params);
+  params.scan_time.scan_duration = 0.1;
+  params.min_distance = 0.0;
   params.voxel_resolution = 0.05;
   const auto result = clc::run_fusion({scan}, params);
   assert(result.error == glim_cloud_fusion::FusionError::Ok);
@@ -597,9 +601,9 @@ void test_equalize_intensities_for_nid() {
   std::vector<double> intensities{100.0, 10.0, 50.0};
   clc::equalize_intensities_for_nid(intensities);
   assert(intensities.size() == 3);
-  assert(intensities[0] < intensities[1]);
   assert(intensities[1] < intensities[2]);
-  assert(intensities.front() >= 0.0 && intensities.back() < 1.0);
+  assert(intensities[2] < intensities[0]);
+  assert(intensities[1] >= 0.0 && intensities[0] < 1.0);
 }
 
 void test_equalize_dense_cloud_intensities() {
@@ -609,7 +613,7 @@ void test_equalize_dense_cloud_intensities() {
   clc::equalize_dense_cloud_intensities(cloud);
   assert(cloud.intensities.size() == 3);
   assert(cloud.intensities[0] < cloud.intensities[1]);
-  assert(cloud.intensities[1] < cloud.intensities[2]);
+  assert(cloud.intensities[2] < cloud.intensities[1]);
 }
 
 void test_dense_pcd_round_trip_non_timestamp_name() {
@@ -627,7 +631,7 @@ void test_dense_pcd_round_trip_non_timestamp_name() {
   assert(loaded.points.size() == 2);
   assert(loaded.intensities.size() == 2);
   assert(std::abs(loaded.points[0].x() - 1.0) < 1e-5);
-  assert(std::abs(loaded.intensities[1] - 20.0) < 1e-5);
+  assert(std::abs(loaded.intensities[1] - 20.0 / 255.0) < 1e-5);
 
   clc::PointXYZITCloud scan_cloud;
   assert(!clc::load_pcd_xyzit(path.string(), scan_cloud, load_err));

@@ -72,6 +72,8 @@ struct GlobalMaskMeta {
   std::string path;
   int width = 0;
   int height = 0;
+  double min_range = 0.0;
+  double max_range = 0.0;
   bool keep_inside = false;
   /// Polygon keep/remove edits in native range-image pixel coordinates.
   std::vector<MaskPolygonOp> ops;

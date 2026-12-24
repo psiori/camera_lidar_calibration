@@ -26,6 +26,7 @@ class RangeImageItem : public QQuickPaintedItem {
   Q_PROPERTY(bool drawing READ drawing NOTIFY drawingChanged)
   /// Scale image to fill item height (mask editor layout).
   Q_PROPERTY(bool fillBounds READ fillBounds WRITE setFillBounds NOTIFY fillBoundsChanged)
+  Q_PROPERTY(int previewRotation READ rotation WRITE setRotation NOTIFY rotationChanged)
   /// Closed polygon drawn in display coordinates before keep/remove.
   Q_PROPERTY(QVariantList closedPolygonOverlay READ closedPolygonOverlay WRITE setClosedPolygonOverlay
                  NOTIFY closedPolygonOverlayChanged)
@@ -55,6 +56,8 @@ class RangeImageItem : public QQuickPaintedItem {
   /// When true, scale the image to fill the item height (mask editor layout).
   bool fillBounds() const { return fill_bounds_; }
   void setFillBounds(bool fill);
+  int rotation() const { return rotation_; }
+  void setRotation(int degrees);
   /// Vertices of a closed polygon drawn in display space (for overlay preview).
   QVariantList closedPolygonOverlay() const { return closed_polygon_overlay_; }
   void setClosedPolygonOverlay(const QVariantList& vertices);
@@ -89,6 +92,7 @@ class RangeImageItem : public QQuickPaintedItem {
   void rangeNativeSizeChanged();
   void drawingChanged();
   void fillBoundsChanged();
+  void rotationChanged();
   void closedPolygonOverlayChanged();
   void maskControllerChanged();
   void imageOptimizationMaskModeChanged();
@@ -129,6 +133,7 @@ class RangeImageItem : public QQuickPaintedItem {
   int range_native_height_ = 0;
   bool drawing_ = false;
   bool fill_bounds_ = false;
+  int rotation_ = 0;
   std::vector<QPointF> current_native_vertices_;
   std::vector<QPointF> pending_closed_native_vertices_;
   QVariantList closed_polygon_overlay_;

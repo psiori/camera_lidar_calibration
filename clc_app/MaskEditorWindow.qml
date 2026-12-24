@@ -81,6 +81,27 @@ Window {
 
         RowLayout {
             Layout.fillWidth: true
+            Label { text: qsTr("Scan") }
+            Slider {
+                Layout.fillWidth: true
+                from: 0
+                to: Math.max(0, controller.maskPreviewScanCount - 1)
+                value: controller.maskPreviewScanIndex
+                onMoved: controller.setMaskPreviewScanIndex(Math.round(value))
+            }
+            Label { text: controller.maskPreviewScanCount > 0 ? (controller.maskPreviewScanIndex + 1) + " / " + controller.maskPreviewScanCount : "0 / 0" }
+            Button { text: qsTr("Rotate 90°"); onClicked: controller.rotateMaskPreview() }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            Label { text: qsTr("Min range (m)") }
+            SpinBox { editable: true; from: 0; to: 20000; stepSize: 1; value: Math.round(controller.maskMinRange * 10); textFromValue: v => v === 0 ? qsTr("Off") : (v / 10).toFixed(1); valueFromText: t => t === qsTr("Off") ? 0 : Math.round(Number(t) * 10); onValueModified: controller.setMaskMinRange(value / 10) }
+            Label { text: qsTr("Max range (m)") }
+            SpinBox { editable: true; from: 0; to: 20000; stepSize: 1; value: Math.round(controller.maskMaxRange * 10); textFromValue: v => v === 0 ? qsTr("Off") : (v / 10).toFixed(1); valueFromText: t => t === qsTr("Off") ? 0 : Math.round(Number(t) * 10); onValueModified: controller.setMaskMaxRange(value / 10) }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
             Button {
                 text: qsTr("Close polygon")
                 enabled: rangeView.drawing
@@ -140,6 +161,7 @@ Window {
             rangeNativeWidth: controller.rangeImageNativeWidth
             rangeNativeHeight: controller.rangeImageNativeHeight
             maskController: controller
+            previewRotation: controller.maskPreviewRotation
         }
 
         Label {

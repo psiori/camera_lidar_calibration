@@ -206,6 +206,16 @@ void RangeImageItem::setFillBounds(bool fill) {
   emit fillBoundsChanged();
 }
 
+void RangeImageItem::setRotation(int degrees) {
+  degrees = ((degrees % 360) + 360) % 360;
+  degrees = (static_cast<int>(std::lround(degrees / 90.0)) * 90) % 360;
+  if (rotation_ == degrees) return;
+  rotation_ = degrees;
+  updateImplicitHeight();
+  update();
+  emit rotationChanged();
+}
+
 /// RangeImageItem::setClosedPolygonOverlay — set Closed Polygon Overlay.
 void RangeImageItem::setClosedPolygonOverlay(const QVariantList& vertices) {
   if (closed_polygon_overlay_ == vertices) {
@@ -249,8 +259,8 @@ QRectF RangeImageItem::imageDestRect() const {
     return {};
   }
   const qreal scale = displayScale();
-  const qreal iw = image_.width() * scale;
-  const qreal ih = image_.height() * scale;
+  const qreal iw = (rotation_ % 180 ? image_.height() : image_.width()) * scale;
+  const qreal ih = (rotation_ % 180 ? image_.width() : image_.height()) * scale;
   qreal x0 = kEdgeClickMargin;
   qreal y0 = kEdgeClickMargin;
   if (fill_bounds_ && height() > 0) {
@@ -328,7 +338,7 @@ qreal RangeImageItem::displayScale() const {
   if (avail_w <= 0) {
     return 1.0;
   }
-  const qreal scale_w = avail_w / static_cast<qreal>(image_.width());
+  const qreal scale_w = avail_w / static_cast<qreal>(rotation_ % 180 ? image_.height() : image_.width());
   if (!fill_bounds_ || height() <= 0) {
     return scale_w;
   }
@@ -336,28 +346,33 @@ qreal RangeImageItem::displayScale() const {
   if (avail_h <= 0) {
     return scale_w;
   }
-  const qreal scale_h = avail_h / static_cast<qreal>(image_.height());
+  const qreal scale_h = avail_h / static_cast<qreal>(rotation_ % 180 ? image_.width() : image_.height());
   return std::min(scale_w, scale_h);
 }
 
 /// RangeImageItem::displayToNative — display To Native.
 QPointF RangeImageItem::displayToNative(const QPointF& display) const {
   const QRectF dest = imageDestRect();
-  const qreal scale = displayScale();
-  const qreal y_scale = displayYScale();
-  if (scale <= 0 || dest.isEmpty()) {
-    return {};
-  }
-  const QPointF local = display - dest.topLeft();
-  return {local.x() / scale, local.y() / (scale * y_scale)};
+  if (dest.isEmpty()) return {};
+  const qreal x = (display.x() - dest.left()) / dest.width();
+  const qreal y = (display.y() - dest.top()) / dest.height();
+  if (rotation_ == 90) return {y * nativeWidth(), (1 - x) * nativeHeight()};
+  if (rotation_ == 180) return {(1 - x) * nativeWidth(), (1 - y) * nativeHeight()};
+  if (rotation_ == 270) return {(1 - y) * nativeWidth(), x * nativeHeight()};
+  return {x * nativeWidth(), y * nativeHeight()};
 }
 
 /// RangeImageItem::nativeToDisplay — native To Display.
 QPointF RangeImageItem::nativeToDisplay(const QPointF& native) const {
   const QRectF dest = imageDestRect();
-  const qreal scale = displayScale();
-  const qreal y_scale = displayYScale();
-  return dest.topLeft() + QPointF(native.x() * scale, native.y() * scale * y_scale);
+  if (nativeWidth() <= 0 || nativeHeight() <= 0) return {};
+  const qreal x = native.x() / nativeWidth();
+  const qreal y = native.y() / nativeHeight();
+  QPointF rotated(x, y);
+  if (rotation_ == 90) rotated = {1 - y, x};
+  else if (rotation_ == 180) rotated = {1 - x, 1 - y};
+  else if (rotation_ == 270) rotated = {y, 1 - x};
+  return dest.topLeft() + QPointF(rotated.x() * dest.width(), rotated.y() * dest.height());
 }
 
 /// RangeImageItem::nativeVertexForClick — native Vertex For Click.
@@ -566,14 +581,21 @@ void RangeImageItem::paint(QPainter* painter) {
   painter->fillRect(margin_rect, QColor(42, 44, 48));
   painter->setPen(QPen(QColor(90, 95, 105), 1.0));
   painter->drawRect(margin_rect);
-  painter->drawImage(dest, image_);
-
+  painter->save();
+  const QPointF center = dest.center();
+  painter->translate(center);
+  painter->rotate(rotation_);
+  const qreal drawWidth = rotation_ % 180 ? dest.height() : dest.width();
+  const qreal drawHeight = rotation_ % 180 ? dest.width() : dest.height();
+  const QRectF localDest(-drawWidth * 0.5, -drawHeight * 0.5, drawWidth, drawHeight);
+  painter->drawImage(localDest, image_);
   clc_app::mask_overlay::paintExcludedMaskOverlay(
-    painter, dest, mask_width_, mask_height_, mask_data_);
+    painter, localDest, mask_width_, mask_height_, mask_data_);
 
   painter->setPen(QPen(QColor(120, 130, 150), 1.5));
   painter->setBrush(Qt::NoBrush);
-  painter->drawRect(dest);
+  painter->drawRect(localDest);
+  painter->restore();
 
   const auto draw_polygon_overlay = [&](const std::vector<QPointF>& vertices, bool closed) {
     clc_app::mask_overlay::paintPolygonOverlay(

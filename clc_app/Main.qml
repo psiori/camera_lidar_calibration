@@ -148,7 +148,11 @@ ApplicationWindow {
             }
         }
 
-        Flickable {
+        ColumnLayout {
+          Layout.fillWidth: true
+          spacing: 0
+          Flickable {
+            id: calibrationDatasetFlickable
             enabled: !controller.automaticAlignmentRunning
             Layout.fillWidth: true
             Layout.preferredHeight: calibrationDatasetRow.implicitHeight
@@ -156,7 +160,6 @@ ApplicationWindow {
             contentHeight: height
             clip: true
             flickableDirection: Flickable.HorizontalFlick
-            ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
           RowLayout {
             id: calibrationDatasetRow
             height: parent.height
@@ -246,6 +249,16 @@ ApplicationWindow {
                 enabled: controller.canChangeActiveCalibrationDataset
                 onClicked: controller.removeActiveCalibrationDataset()
             }
+          }
+        }
+          ScrollBar {
+            Layout.fillWidth: true
+            policy: ScrollBar.AsNeeded
+            orientation: Qt.Horizontal
+            size: calibrationDatasetFlickable.width / Math.max(1, calibrationDatasetFlickable.contentWidth)
+            position: calibrationDatasetFlickable.visibleArea.xPosition
+            active: hovered || pressed
+            onPositionChanged: if (pressed) calibrationDatasetFlickable.contentX = position * calibrationDatasetFlickable.contentWidth
           }
         }
 
